@@ -27,5 +27,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ClaudeLegacy-ipa
-          path: build/output/ClaudeLegacy.ipa
+          name: IIIANCLI
+          path: build/output/IIIANCLI.ipa
