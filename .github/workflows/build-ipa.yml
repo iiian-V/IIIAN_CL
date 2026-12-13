@@ -20,7 +20,22 @@ jobs:
           fi
           ls "Polyfills/layout/Library/Application Support/Polyfills"
 
+      # Every build gets the next version: major.minor from the project,
+      # patch = run number - 5, so the first automatic build (run 7) is 0.0.2,
+      # following the last hand-set version 0.0.1 (runs 4-6).
+      - name: Version
+        id: version
+        run: |
+          base=$(grep -m1 -oE 'MARKETING_VERSION = [0-9]+\.[0-9]+' ClaudeLegacy.xcodeproj/project.pbxproj | grep -oE '[0-9]+\.[0-9]+$')
+          patch=$(( GITHUB_RUN_NUMBER - 5 ))
+          echo "version=${base}.${patch}" >> "$GITHUB_OUTPUT"
+          echo "build=${patch}" >> "$GITHUB_OUTPUT"
+          echo "### IIIANCLI ${base}.${patch} (${patch})" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build unsigned IPA
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_BUILD: ${{ steps.version.outputs.build }}
         run: |
           chmod +x build.sh
           ./build.sh

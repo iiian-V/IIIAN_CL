@@ -22,6 +22,17 @@ fi
 rm -rf "${BUILD_DIR}"
 mkdir -p "${OUTPUT_DIR}"
 
+# Version for this build, when given (CI sets it for every build); otherwise
+# the project's own MARKETING_VERSION / CURRENT_PROJECT_VERSION.
+VERSION_ARGS=()
+if [ -n "${APP_VERSION:-}" ]; then
+    VERSION_ARGS+=("MARKETING_VERSION=${APP_VERSION}")
+fi
+if [ -n "${APP_BUILD:-}" ]; then
+    VERSION_ARGS+=("CURRENT_PROJECT_VERSION=${APP_BUILD}")
+fi
+echo ">> Version: ${APP_VERSION:-from project} (${APP_BUILD:-from project})"
+
 # Build archive (no codesigning)
 echo ">> Archiving..."
 xcodebuild archive \
@@ -36,6 +47,7 @@ xcodebuild archive \
     CODE_SIGN_ENTITLEMENTS="" \
     DEVELOPMENT_TEAM="" \
     PROVISIONING_PROFILE_SPECIFIER="" \
+    "${VERSION_ARGS[@]}" \
     > "${BUILD_DIR}/xcodebuild.log" 2>&1 || {
         echo "xcodebuild failed:"
         grep -E "error:" -A 3 "${BUILD_DIR}/xcodebuild.log" | head -80
