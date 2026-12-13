@@ -36,7 +36,15 @@ xcodebuild archive \
     CODE_SIGN_ENTITLEMENTS="" \
     DEVELOPMENT_TEAM="" \
     PROVISIONING_PROFILE_SPECIFIER="" \
-    | tail -5
+    > "${BUILD_DIR}/xcodebuild.log" 2>&1 || {
+        echo "xcodebuild failed:"
+        grep -E "error:" -A 3 "${BUILD_DIR}/xcodebuild.log" | head -80
+        tail -20 "${BUILD_DIR}/xcodebuild.log"
+        exit 1
+    }
+# Warnings from the app's own sources, then the usual summary.
+grep -E "ClaudeLegacy/[A-Za-z]+\.m:[0-9]+:[0-9]+: warning:" "${BUILD_DIR}/xcodebuild.log" | sort -u | head -40 || true
+tail -5 "${BUILD_DIR}/xcodebuild.log"
 
 # Package IPA from archive
 echo ">> Packaging IPA..."

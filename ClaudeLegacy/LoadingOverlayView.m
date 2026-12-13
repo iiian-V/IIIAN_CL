@@ -79,12 +79,16 @@
     _messageLabel.hidden = YES;
 
     _errorDetailsLabel = [[UILabel alloc] init];
-    _errorDetailsLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    _errorDetailsLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
     _errorDetailsLabel.textColor = UIColor.secondaryLabelColor;
-    _errorDetailsLabel.textAlignment = NSTextAlignmentCenter;
-    _errorDetailsLabel.numberOfLines = 6;
+    _errorDetailsLabel.textAlignment = NSTextAlignmentLeft;
+    _errorDetailsLabel.numberOfLines = 24;
     _errorDetailsLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _errorDetailsLabel.hidden = YES;
+    // Tap to copy, so the diagnostics can be pasted instead of photographed.
+    _errorDetailsLabel.userInteractionEnabled = YES;
+    [_errorDetailsLabel addGestureRecognizer:
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(copyErrorDetails)]];
 
     _retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _retryButton.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -122,14 +126,14 @@
 
     // Beats the labels' compression resistance (750) so long text wraps inside
     // the fixed width instead of stretching the stack and truncating.
-    NSLayoutConstraint *width = [_stack.widthAnchor constraintEqualToConstant:280];
+    NSLayoutConstraint *width = [_stack.widthAnchor constraintEqualToConstant:340];
     width.priority = UILayoutPriorityRequired - 1;
 
     [NSLayoutConstraint activateConstraints:@[
         [_stack.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
         [_stack.centerYAnchor constraintEqualToAnchor:self.centerYAnchor constant:-20],
         width,
-        [_stack.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-48],
+        [_stack.widthAnchor constraintLessThanOrEqualToAnchor:self.widthAnchor constant:-32],
     ]];
 
     _versionLabel = [[UILabel alloc] init];
@@ -206,6 +210,18 @@
     _progressView.hidden = YES;
     _stageLabel.hidden = YES;
     _detailLabel.hidden = YES;
+}
+
+- (void)copyErrorDetails {
+    NSString *text = _errorDetailsLabel.text;
+    if (text.length == 0) {
+        return;
+    }
+    static NSString *const copiedNotice = @"Details copied to the clipboard.";
+    NSString *message = [_messageLabel.text isEqualToString:copiedNotice] ? @"" : (_messageLabel.text ?: @"");
+    UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"%@\n%@\n\n%@",
+                                             message, [self versionString], text];
+    _messageLabel.text = copiedNotice;
 }
 
 - (void)resetToLoading {

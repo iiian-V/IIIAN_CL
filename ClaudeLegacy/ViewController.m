@@ -12,6 +12,7 @@
 
 #import <WebKit/WebKit.h>
 #import <os/proc.h>
+#import <sys/utsname.h>
 
 /// Where claude.ai's modules are served from; the transpiler resolves relative
 /// imports against it. Must match BASE_URL in patch.js.
@@ -35,11 +36,72 @@ static const NSTimeInterval kSettleAfterModuleFailure = 2.5;
 static const NSTimeInterval kMinimumElapsedBeforeErrorScreen = 30.0;
 /// Hard stop: never keep the overlay up longer than this.
 static const NSTimeInterval kLoadingTimeout = 60.0;
-/// The first launch transpiles every module inside the web process, which is what
-/// gets it killed on low-memory devices. Each module is cached as soon as it is
-/// transpiled, so a reload resumes with less left to do: reload by itself this
-/// many times in a row before asking the user.
-static const NSInteger kMaxAutomaticCrashReloads = 4;
+/// Crash diagnostics: a page with no crash for this long after it finished
+/// loading counts as surviving.
+static const NSTimeInterval kDiagStableAfterFinish = 12.0;
+static const NSTimeInterval kDiagStableAfterFinishLocal = 3.0;
+/// A step that never finishes loading ends here.
+static const NSTimeInterval kDiagStepTimeout = 45.0;
+static NSString *const kLastDiagnosticsReportKey = @"LastDiagnosticsReport";
+static NSString *const kClaudeURL = @"https://claude.ai";
+/// A blank page loaded without network, to test WebKit and the injected scripts
+/// on their own.
+static NSString *const kDiagTestPage =
+    @"<!DOCTYPE html><html><head><meta name=viewport content='width=device-width'></head>"
+     "<body><p>IIIANCLI diagnostics test page</p></body></html>";
+
+/// One page load of the crash diagnostics: which page, and what is injected.
+@interface DiagStep : NSObject
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) BOOL claudePage;   // NO: the local test page
+@property (nonatomic, assign) BOOL transpiler;   // legacy-transpiler.js + patch.js
+@property (nonatomic, copy, nullable) NSArray<PolyfillEntry *> *polyfills;
+@property (nonatomic, assign) BOOL isBisect;
+// Result
+@property (nonatomic, assign) BOOL ended;
+@property (nonatomic, assign) BOOL crashed;
+@property (nonatomic, copy, nullable) NSString *outcome;
++ (instancetype)named:(NSString *)name
+               claude:(BOOL)claude
+           transpiler:(BOOL)transpiler
+            polyfills:(nullable NSArray<PolyfillEntry *> *)polyfills;
+@end
+
+@implementation DiagStep
++ (instancetype)named:(NSString *)name
+               claude:(BOOL)claude
+           transpiler:(BOOL)transpiler
+            polyfills:(nullable NSArray<PolyfillEntry *> *)polyfills {
+    DiagStep *step = [[DiagStep alloc] init];
+    step.name = name;
+    step.claudePage = claude;
+    step.transpiler = transpiler;
+    step.polyfills = polyfills.count > 0 ? polyfills : nil;
+    return step;
+}
+@end
+
+/// Reports page milestones to the app as they happen, so the last ones before a
+/// web process crash survive it. Plain ES5: it must run on any iOS version.
+static NSString *const kTraceScript =
+    @"(function(){"
+     "var post=function(t){try{window.webkit.messageHandlers.loadingStatus.postMessage({stage:'trace',text:String(t).slice(0,140)})}catch(e){}};"
+     "var short=function(u){u=String(u||'').split('?')[0];var p=u.split('/');return p[p.length-1]||u};"
+     "post('document start '+location.pathname);"
+     "document.addEventListener('readystatechange',function(){post('readyState '+document.readyState)});"
+     "window.addEventListener('error',function(e){var t=e&&e.target;"
+       "post(e&&e.message?'error '+e.message+(e.filename?' @'+short(e.filename)+':'+e.lineno:'')"
+       ":'load error '+(t&&t.tagName||'')+' '+short(t&&(t.src||t.href)))},true);"
+     "new MutationObserver(function(ms){for(var i=0;i<ms.length;i++){var n=ms[i].addedNodes;"
+       "for(var j=0;j<n.length;j++){var x=n[j];"
+         "if(x.tagName==='SCRIPT'){post('script '+(x.src?short(x.src):'inline '+(x.textContent||'').length+'B')+(x.type?' ['+x.type+']':''))}"
+         "else if(x.tagName==='LINK'&&x.rel&&x.rel!=='stylesheet'&&x.rel!=='icon'){post('link '+x.rel+' '+short(x.href))}"
+       "}}}).observe(document.documentElement||document,{childList:true,subtree:true});"
+    "})();";
+
+/// Most recent page events kept for the crash screen.
+static const NSUInteger kMaxTraceEntries = 40;
+static const NSUInteger kTraceEntriesShown = 8;
 
 @interface ViewController () <WKNavigationDelegate, WKScriptMessageHandler>
 
@@ -71,6 +133,24 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 @property (nonatomic, assign) NSInteger modulesCompiled;
 @property (nonatomic, assign) NSInteger modulesEvaluated;
 @property (nonatomic, copy, nullable) NSString *currentModule;
+@property (nonatomic, assign) NSInteger pageErrors;
+/// Page events of the current page load, oldest first.
+@property (nonatomic, strong) NSMutableArray<NSString *> *pageTrace;
+
+// Crash diagnostics
+@property (nonatomic, assign) BOOL diagnosticsRunning;
+@property (nonatomic, strong) NSMutableArray<DiagStep *> *diagQueue;
+@property (nonatomic, strong) NSMutableArray<DiagStep *> *diagDone;
+@property (nonatomic, strong, nullable) DiagStep *diagCurrent;
+@property (nonatomic, strong, nullable) NSDate *diagStepStartedAt;
+@property (nonatomic, strong, nullable) NSDate *diagPageFinishedAt;
+@property (nonatomic, strong, nullable) NSTimer *diagTimer;
+@property (nonatomic, copy, nullable) NSString *diagTrigger;
+/// Polyfill bisection: the entries still suspected, and the setup they are tested in.
+@property (nonatomic, copy, nullable) NSArray<PolyfillEntry *> *bisectSuspects;
+@property (nonatomic, copy, nullable) NSArray<PolyfillEntry *> *bisectTesting;
+@property (nonatomic, assign) BOOL bisectWithTranspiler;
+@property (nonatomic, copy, nullable) NSString *bisectResult;
 
 @end
 
@@ -174,14 +254,57 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     [_webView removeObserver:self forKeyPath:@"estimatedProgress"];
 }
 
+/// (Re)installs the user scripts; takes effect on the next navigation. The trace
+/// script always goes first.
+- (void)installUserScriptsWithTranspiler:(BOOL)transpiler
+                               polyfills:(nullable NSArray<PolyfillEntry *> *)polyfills {
+    WKUserContentController *controller = _webView.configuration.userContentController;
+    [controller removeAllUserScripts];
+
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:kTraceScript
+                                                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                  forMainFrameOnly:YES]];
+    [self injectIOSVersion];
+    [self injectCustomCSS];
+    if (transpiler) {
+        [self injectScriptNamed:@"legacy-transpiler"];
+        [self injectScriptNamed:@"patch"];
+    }
+    if (polyfills.count > 0) {
+        [PolyfillsLoader injectEntries:polyfills intoController:controller];
+    }
+}
+
+- (void)installNormalUserScripts {
+    [self installUserScriptsWithTranspiler:YES polyfills:[PolyfillsLoader entries]];
+}
+
+- (void)addTrace:(NSString *)text {
+    if (text.length == 0) {
+        return;
+    }
+    if (self.pageTrace == nil) {
+        self.pageTrace = [NSMutableArray array];
+    }
+    [self.pageTrace addObject:text];
+    if (self.pageTrace.count > kMaxTraceEntries) {
+        [self.pageTrace removeObjectAtIndex:0];
+    }
+}
+
+- (NSString *)lastTraces:(NSUInteger)count {
+    NSUInteger n = MIN(count, self.pageTrace.count);
+    if (n == 0) {
+        return @"(no page events)";
+    }
+    NSArray *tail = [self.pageTrace subarrayWithRange:NSMakeRange(self.pageTrace.count - n, n)];
+    return [tail componentsJoinedByString:@" > "];
+}
+
 - (void)startLoading {
     [self.loadingOverlay setStage:@"Preparing compatibility layer" detail:nil];
 
-    [self injectIOSVersion];
-    [self injectCustomCSS];
-    [self injectScriptNamed:@"legacy-transpiler"];
-    [self injectScriptNamed:@"patch"];
-    [PolyfillsLoader injectPolyfillsIntoController:_webView.configuration.userContentController];
+    [self installNormalUserScripts];
 
     [self.loadingOverlay setProgress:0.05 animated:YES];
     [self.loadingOverlay setStage:@"Connecting to claude.ai" detail:nil];
@@ -247,6 +370,9 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     if (![self isLoadingOverlayVisible]) {
         [self.settleTimer invalidate];
         self.settleTimer = nil;
+        return;
+    }
+    if (self.diagnosticsRunning) {
         return;
     }
 
@@ -320,6 +446,9 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 }
 
 - (void)finishLoading {
+    if (self.diagnosticsRunning) {
+        return;
+    }
     [self.settleTimer invalidate];
     self.settleTimer = nil;
 
@@ -362,7 +491,7 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 /// Turns the overlay into an error screen. Keeps the overlay up on purpose: a
 /// failed load leaves a blank web view behind, which tells the user nothing.
 - (void)showFailure:(NSString *)message details:(NSString *)details {
-    if (![self isLoadingOverlayVisible]) {
+    if (![self isLoadingOverlayVisible] || self.diagnosticsRunning) {
         return;
     }
 
@@ -383,9 +512,13 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
         strongSelf.consecutiveCrashes = 0;
         strongSelf.lastErrorMessage = nil;
         [strongSelf resetLoadingProgress];
-        [strongSelf.webView reload];
+        [strongSelf reloadClaudeAfterFailure];
     } continueHandler:^{
         typeof(self) strongSelf = weakSelf;
+        if ([strongSelf showingDiagnosticsPage]) {
+            // Nothing to continue to on the parked page: load Claude behind the overlay.
+            [strongSelf reloadClaudeAfterFailure];
+        }
         [strongSelf.loadingOverlay dismiss];
     }];
 }
@@ -466,14 +599,16 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     [self beginPageGeneration];
-    if ([self isLoadingOverlayVisible]) {
+    [self addTrace:[NSString stringWithFormat:@"navigate %@%@", webView.URL.host ?: @"", webView.URL.path ?: @""]];
+    if ([self isLoadingOverlayVisible] && !self.diagnosticsRunning) {
         [self.loadingOverlay setStage:@"Connecting to claude.ai" detail:webView.URL.host];
         [self noteActivity];
     }
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
-    if ([self isLoadingOverlayVisible] && self.modulesDone == 0) {
+    [self addTrace:[NSString stringWithFormat:@"commit %@", webView.URL.path ?: @""]];
+    if ([self isLoadingOverlayVisible] && self.modulesDone == 0 && !self.diagnosticsRunning) {
         [self.loadingOverlay setStage:@"Loading page" detail:webView.URL.path];
         [self noteActivity];
     }
@@ -481,6 +616,14 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [webView.scrollView.refreshControl endRefreshing];
+    [self addTrace:@"navigation finished"];
+
+    if (self.diagnosticsRunning) {
+        if (self.diagCurrent != nil && self.diagPageFinishedAt == nil) {
+            self.diagPageFinishedAt = [NSDate date];
+        }
+        return;
+    }
 
     self.navigationFinished = YES;
     if ([self isLoadingOverlayVisible] && self.modulesDone == 0) {
@@ -489,51 +632,317 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     }
 }
 
+- (void)handleNavigationError:(NSError *)error {
+    if (error.code == NSURLErrorCancelled) {
+        return;
+    }
+    [self addTrace:[NSString stringWithFormat:@"load failed: %@", error.localizedDescription]];
+    if (self.diagnosticsRunning) {
+        [self endDiagStepCrashed:NO
+                         outcome:[NSString stringWithFormat:@"load failed: %@", error.localizedDescription]];
+        return;
+    }
+    [self showFailureForError:error];
+}
+
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [webView.scrollView.refreshControl endRefreshing];
-    if (error.code != NSURLErrorCancelled) {
-        [self showFailureForError:error];
-    }
+    [self handleNavigationError:error];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [webView.scrollView.refreshControl endRefreshing];
-    if (error.code != NSURLErrorCancelled) {
-        [self showFailureForError:error];
-    }
+    [self handleNavigationError:error];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [webView.scrollView.refreshControl endRefreshing];
     self.consecutiveCrashes += 1;
-    NSString *diagnostics = [self moduleDiagnostics];
-    NSLog(@"[loading] web process terminated (%ld in a row)\n%@", (long)self.consecutiveCrashes, diagnostics);
+    NSString *where = [NSString stringWithFormat:@"modules %ld requested/%ld run · last: %@",
+                       (long)self.modulesRequested, (long)self.modulesEvaluated,
+                       [self lastTraces:kTraceEntriesShown]];
+    NSLog(@"[loading] web process terminated: %@\n%@", where, [self moduleDiagnostics]);
+
+    if (self.diagnosticsRunning) {
+        [self endDiagStepCrashed:YES
+                         outcome:[NSString stringWithFormat:@"CRASH · last: %@", [self lastTraces:3]]];
+        return;
+    }
+
     [self beginPageGeneration];
+    if ([self showingDiagnosticsPage]) {
+        // The parked blank page behind the report: nothing to diagnose.
+        return;
+    }
+    [self startDiagnosticsAfterCrash:where];
+}
+
+#pragma mark - Crash diagnostics
+
+/// Runs every test page load in one go after the web process crashes, then shows
+/// a single report: whether WebKit, claude.ai itself or one of the injected
+/// scripts is to blame, down to the single polyfill file when it is one of them.
+- (void)startDiagnosticsAfterCrash:(NSString *)where {
+    NSArray<PolyfillEntry *> *all = [PolyfillsLoader entries];
+    self.diagnosticsRunning = YES;
+    self.diagTrigger = where;
+    self.diagDone = [NSMutableArray array];
+    self.bisectSuspects = nil;
+    self.bisectTesting = nil;
+    self.bisectResult = nil;
+    // The verdict reads these by position: keep the order.
+    self.diagQueue = [@[
+        [DiagStep named:@"test page, nothing injected" claude:NO transpiler:NO polyfills:nil],
+        [DiagStep named:@"test page, all scripts" claude:NO transpiler:YES polyfills:all],
+        [DiagStep named:@"claude.ai, nothing injected" claude:YES transpiler:NO polyfills:nil],
+        [DiagStep named:@"claude.ai, polyfills only" claude:YES transpiler:NO polyfills:all],
+        [DiagStep named:@"claude.ai, transpiler only" claude:YES transpiler:YES polyfills:nil],
+        [DiagStep named:@"claude.ai, all scripts" claude:YES transpiler:YES polyfills:all],
+    ] mutableCopy];
 
     [self showLoadingOverlay];
     if (self.showingFailure) {
         [self.loadingOverlay resetToLoading];
+        self.showingFailure = NO;
     }
+    [self.settleTimer invalidate];
+    self.settleTimer = nil;
 
-    if (self.consecutiveCrashes <= kMaxAutomaticCrashReloads) {
-        NSString *detail = [NSString stringWithFormat:@"Out of memory · retry %ld of %ld",
-                            (long)self.consecutiveCrashes, (long)kMaxAutomaticCrashReloads];
-        [self.loadingOverlay setStage:@"Resuming from cache" detail:detail];
-        self.lastErrorMessage = nil;
-        self.errorCount = 0;
-        [self resetLoadingProgress];
-        // Give the system a moment to reclaim the dead process's memory first.
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf.webView reload];
-        });
+    [self.diagTimer invalidate];
+    self.diagTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                      target:self
+                                                    selector:@selector(diagTick)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    [self scheduleNextDiagStep];
+}
+
+- (void)scheduleNextDiagStep {
+    self.diagCurrent = nil;
+    // Give a crashed web process a moment to be cleaned up before the next load.
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf runNextDiagStep];
+    });
+}
+
+- (void)runNextDiagStep {
+    if (!self.diagnosticsRunning) {
         return;
     }
+    if (self.diagQueue.count == 0) {
+        [self planBisectStep];
+    }
+    DiagStep *step = self.diagQueue.firstObject;
+    if (step == nil) {
+        [self finishDiagnostics];
+        return;
+    }
+    [self.diagQueue removeObjectAtIndex:0];
+    self.diagCurrent = step;
+    self.diagStepStartedAt = [NSDate date];
+    self.diagPageFinishedAt = nil;
 
-    [self showFailure:@"The web process stopped — the device may have run out of memory."
-              details:[NSString stringWithFormat:@"Crashed %ld times in a row.\n%@",
-                       (long)self.consecutiveCrashes, diagnostics]];
+    [self.loadingOverlay setStage:[NSString stringWithFormat:@"Running diagnostics · step %ld",
+                                   (long)self.diagDone.count + 1]
+                           detail:step.name];
+
+    [self installUserScriptsWithTranspiler:step.transpiler polyfills:step.polyfills];
+    if (step.claudePage) {
+        [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:kClaudeURL]]];
+    } else {
+        [self.webView loadHTMLString:kDiagTestPage
+                             baseURL:[NSURL URLWithString:@"https://claude.ai/iiiancli-diagnostics"]];
+    }
+}
+
+- (void)diagTick {
+    DiagStep *step = self.diagCurrent;
+    if (!self.diagnosticsRunning || step == nil || step.ended) {
+        return;
+    }
+    NSDate *now = [NSDate date];
+    NSTimeInterval stable = step.claudePage ? kDiagStableAfterFinish : kDiagStableAfterFinishLocal;
+    if (self.diagPageFinishedAt != nil && [now timeIntervalSinceDate:self.diagPageFinishedAt] >= stable) {
+        [self endDiagStepCrashed:NO outcome:@"ok"];
+    } else if ([now timeIntervalSinceDate:self.diagStepStartedAt] >= kDiagStepTimeout) {
+        [self endDiagStepCrashed:NO outcome:@"ok, still loading at 45s"];
+    }
+}
+
+- (void)endDiagStepCrashed:(BOOL)crashed outcome:(NSString *)outcome {
+    DiagStep *step = self.diagCurrent;
+    if (!self.diagnosticsRunning || step == nil || step.ended) {
+        return;
+    }
+    step.ended = YES;
+    step.crashed = crashed;
+
+    NSMutableString *text = [outcome mutableCopy];
+    if (self.pageErrors > 0) {
+        [text appendFormat:@" · %ld JS errors", (long)self.pageErrors];
+    }
+    if (step.transpiler && step.claudePage) {
+        [text appendFormat:@" · %ld modules run", (long)self.modulesEvaluated];
+    }
+    step.outcome = text;
+    [self.diagDone addObject:step];
+    NSLog(@"[diagnostics] %@: %@", step.name, text);
+
+    if (step.isBisect) {
+        [self bisectStepEnded:step];
+    }
+    [self scheduleNextDiagStep];
+}
+
+/// After the fixed steps: if the polyfills are to blame, halve the suspects until
+/// one file is left, then load that one alone to confirm it.
+- (void)planBisectStep {
+    if (self.bisectResult != nil || self.diagDone.count < 6) {
+        return;
+    }
+    if (self.bisectSuspects == nil) {
+        DiagStep *bare = self.diagDone[2];
+        DiagStep *polyfillsOnly = self.diagDone[3];
+        DiagStep *transpilerOnly = self.diagDone[4];
+        DiagStep *everything = self.diagDone[5];
+        if (bare.crashed) {
+            return;
+        }
+        if (polyfillsOnly.crashed) {
+            self.bisectWithTranspiler = NO;
+        } else if (everything.crashed && !transpilerOnly.crashed) {
+            self.bisectWithTranspiler = YES;
+        } else {
+            return;
+        }
+        self.bisectSuspects = [PolyfillsLoader entries];
+    }
+
+    NSArray<PolyfillEntry *> *suspects = self.bisectSuspects;
+    if (suspects.count == 0) {
+        return;
+    }
+    NSArray<PolyfillEntry *> *testing = suspects.count == 1
+        ? suspects
+        : [suspects subarrayWithRange:NSMakeRange(0, suspects.count / 2)];
+    self.bisectTesting = testing;
+
+    NSString *name = suspects.count == 1
+        ? [NSString stringWithFormat:@"confirm %@", suspects.firstObject.name]
+        : [NSString stringWithFormat:@"bisect %lu of %lu polyfills",
+           (unsigned long)testing.count, (unsigned long)suspects.count];
+    DiagStep *step = [DiagStep named:name
+                              claude:YES
+                          transpiler:self.bisectWithTranspiler
+                           polyfills:testing];
+    step.isBisect = YES;
+    [self.diagQueue addObject:step];
+}
+
+- (void)bisectStepEnded:(DiagStep *)step {
+    NSArray<PolyfillEntry *> *suspects = self.bisectSuspects;
+    NSArray<PolyfillEntry *> *testing = self.bisectTesting;
+    if (suspects.count <= 1) {
+        NSString *file = suspects.firstObject.name ?: @"?";
+        self.bisectResult = step.crashed
+            ? [NSString stringWithFormat:@"Culprit: polyfill %@ (crashes on its own)", file]
+            : [NSString stringWithFormat:@"Suspect: polyfill %@ (not alone: needs a combination)", file];
+        return;
+    }
+    // Assumes a single culprit: if the tested half survives, it is in the other half.
+    self.bisectSuspects = step.crashed
+        ? testing
+        : [suspects subarrayWithRange:NSMakeRange(testing.count, suspects.count - testing.count)];
+}
+
+- (NSString *)diagnosticsVerdict {
+    if (self.diagDone.count < 6) {
+        return @"incomplete";
+    }
+    DiagStep *testBare = self.diagDone[0];
+    DiagStep *testAll = self.diagDone[1];
+    DiagStep *bare = self.diagDone[2];
+    DiagStep *polyfillsOnly = self.diagDone[3];
+    DiagStep *transpilerOnly = self.diagDone[4];
+    DiagStep *everything = self.diagDone[5];
+
+    if (testBare.crashed) return @"WebKit crashes even on a blank page.";
+    if (bare.crashed) return @"claude.ai crashes this WebKit with nothing injected: the site, not the app's scripts.";
+    if (self.bisectResult != nil) return self.bisectResult;
+    if (testAll.crashed) return @"The injected scripts crash even a blank page.";
+    if (polyfillsOnly.crashed && transpilerOnly.crashed) return @"Polyfills and transpiler each crash claude.ai.";
+    if (polyfillsOnly.crashed) return @"The polyfills crash claude.ai.";
+    if (transpilerOnly.crashed) return @"legacy-transpiler.js / patch.js crash claude.ai.";
+    if (everything.crashed) return @"Only all scripts together crash claude.ai.";
+    return @"No step crashed: the first crash did not happen again.";
+}
+
+- (NSString *)diagnosticsReport {
+    struct utsname systemInfo;
+    uname(&systemInfo);
+    NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+
+    NSMutableString *report = [NSMutableString stringWithFormat:@"iOS %ld.%ld.%ld · %s · %lu polyfills\n",
+                               (long)os.majorVersion, (long)os.minorVersion, (long)os.patchVersion,
+                               systemInfo.machine, (unsigned long)[PolyfillsLoader entries].count];
+    if (self.diagTrigger != nil) {
+        [report appendFormat:@"First crash: %@\n", self.diagTrigger];
+    }
+
+    NSUInteger number = 1;
+    NSMutableArray<NSString *> *bisectSteps = [NSMutableArray array];
+    for (DiagStep *step in self.diagDone) {
+        if (step.isBisect) {
+            [bisectSteps addObject:[NSString stringWithFormat:@"%lu%@",
+                                    (unsigned long)step.polyfills.count, step.crashed ? @"✗" : @"✓"]];
+            continue;
+        }
+        [report appendFormat:@"%lu. %@: %@\n", (unsigned long)number++, step.name, step.outcome];
+    }
+    if (bisectSteps.count > 0) {
+        [report appendFormat:@"Bisect (%@): %@\n",
+         self.bisectWithTranspiler ? @"with transpiler" : @"polyfills only",
+         [bisectSteps componentsJoinedByString:@" "]];
+    }
+    [report appendFormat:@"Verdict: %@", [self diagnosticsVerdict]];
+    return report;
+}
+
+- (void)finishDiagnostics {
+    self.diagnosticsRunning = NO;
+    self.diagCurrent = nil;
+    [self.diagTimer invalidate];
+    self.diagTimer = nil;
+
+    NSString *report = [self diagnosticsReport];
+    [[NSUserDefaults standardUserDefaults] setObject:report forKey:kLastDiagnosticsReportKey];
+    NSLog(@"[diagnostics] report\n%@", report);
+
+    // Park the web view on a blank page so nothing left running from the last step
+    // can crash and start the diagnostics over while the report is up. Reload and
+    // Continue reinstall the normal scripts and go back to claude.ai.
+    [self installUserScriptsWithTranspiler:NO polyfills:nil];
+    [self.webView loadHTMLString:@"<html><body></body></html>"
+                         baseURL:[NSURL URLWithString:@"https://claude.ai/iiiancli-done"]];
+    [self showLoadingOverlay];
+    [self showFailure:@"Diagnostics finished. Tap the report to copy it." details:report];
+}
+
+/// YES while the web view shows one of the diagnostics' own pages.
+- (BOOL)showingDiagnosticsPage {
+    NSURL *url = self.webView.URL;
+    return [url.host isEqualToString:@"claude.ai"] && [url.path hasPrefix:@"/iiiancli"];
+}
+
+- (void)reloadClaudeAfterFailure {
+    if (self.webView.URL == nil || [self showingDiagnosticsPage]) {
+        [self installNormalUserScripts];
+        [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:kClaudeURL]]];
+    } else {
+        [self.webView reload];
+    }
 }
 
 #pragma mark - WKScriptMessageHandler
@@ -542,9 +951,29 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
       didReceiveScriptMessage:(WKScriptMessage *)message
 {
     if ([message.name isEqualToString:@"loadingStatus"]) {
-        if ([message.body isKindOfClass:NSDictionary.class] &&
-            [message.body[@"stage"] isEqual:@"ready"]) {
+        NSDictionary *body = [message.body isKindOfClass:NSDictionary.class] ? message.body : nil;
+        id stage = body[@"stage"];
+        if ([stage isEqual:@"trace"]) {
+            NSString *text = [body[@"text"] isKindOfClass:NSString.class] ? body[@"text"] : nil;
+            [self addTrace:text];
+            if ([text hasPrefix:@"error "] || [text hasPrefix:@"load error "]) {
+                self.pageErrors += 1;
+            }
+            return;
+        }
+        if ([stage isEqual:@"boot"]) {
+            [self addTrace:@"patch.js running"];
+        }
+        if ([stage isEqual:@"ready"]) {
             self.consecutiveCrashes = 0;
+            [self addTrace:@"ready"];
+            if (self.diagnosticsRunning) {
+                [self endDiagStepCrashed:NO outcome:@"ready"];
+                return;
+            }
+        }
+        if (self.diagnosticsRunning) {
+            return;
         }
         [self handleLoadingStatus:message.body];
         return;
@@ -604,11 +1033,12 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     if (sourceCode == nil) {
         self.pendingTranspiles += 1;
         self.modulesRequested += 1;
+        [self addTrace:[NSString stringWithFormat:@"module %@", file]];
     }
     self.currentModule = file;
     [self noteActivity];
     [self noteSiteBuildFromFile:file];
-    if ([self isLoadingOverlayVisible]) {
+    if ([self isLoadingOverlayVisible] && !self.diagnosticsRunning) {
         [self.loadingOverlay setStage:[self moduleStageText] detail:file];
     }
 
@@ -669,6 +1099,8 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     self.modulesCompiled = 0;
     self.modulesEvaluated = 0;
     self.currentModule = nil;
+    self.pageErrors = 0;
+    self.pageTrace = [NSMutableArray array];
 }
 
 /// What the last page load got through, for the error screen.
@@ -690,7 +1122,9 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     [self noteSiteBuildFromFile:file];
     if ([self isLoadingOverlayVisible]) {
         self.pendingScripts += 1;
-        [self.loadingOverlay setStage:[self moduleStageText] detail:file];
+        if (!self.diagnosticsRunning) {
+            [self.loadingOverlay setStage:[self moduleStageText] detail:file];
+        }
     }
 
     NSString *wrapped = [code stringByAppendingString:@"\n;'ok'"]; // always return a serializable value
@@ -718,8 +1152,10 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
         strongSelf.modulesEvaluated += 1;
         if ([strongSelf isLoadingOverlayVisible]) {
             strongSelf.pendingScripts = MAX(0, strongSelf.pendingScripts - 1);
-            [strongSelf.loadingOverlay setStage:[strongSelf moduleStageText] detail:file];
-            [strongSelf updateModuleProgress];
+            if (!strongSelf.diagnosticsRunning) {
+                [strongSelf.loadingOverlay setStage:[strongSelf moduleStageText] detail:file];
+                [strongSelf updateModuleProgress];
+            }
         }
     }];
 }
