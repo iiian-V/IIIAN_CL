@@ -100,9 +100,50 @@
     readyTimer = setTimeout(checkReady, 800);
   };
 
+  // Modules are fetched and transpiled by the app, outside this web process:
+  // parsing claude.ai's chunks here is what ran it out of memory. The app
+  // evaluates the result straight into the page.
+  const nativeLoader =
+    window.webkit &&
+    window.webkit.messageHandlers &&
+    window.webkit.messageHandlers.moduleLoader;
+
+  const loadModule = nativeLoader
+    ? (src) => {
+        status({ stage: "download", file: shortName(src) });
+        nativeLoader.postMessage({
+          src: String(src),
+          file: shortName(src),
+          userAgent: navigator.userAgent,
+        });
+        scheduleReadyCheck();
+      }
+    : undefined;
+
+  // Called by the app when it could not download a module itself: fetch it here
+  // and hand only the source text over for transpiling.
+  window.__iiianFetchModule = (src) => {
+    fetch(src)
+      .then((r) => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      })
+      .then((code) => {
+        nativeLoader.postMessage({ src: src, file: shortName(src), code: code });
+      })
+      .catch((e) => {
+        reportError(
+          "Failed to download " + shortName(src) + ": " + (e && e.message ? e.message : e),
+          false
+        );
+        nativeLoader.postMessage({ src: src, file: shortName(src), failed: true });
+      });
+  };
+
   try {
     window.LegacyTranspiler.init({
       BASE_URL,
+      loadModule,
       // Emit code without indentation: smaller strings in the page, over the
       // native bridge and in the cache.
       minify: true,

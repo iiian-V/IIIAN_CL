@@ -8381,6 +8381,12 @@ var LegacyTranspiler = (() => {
       return;
     }
     loaded.add(src);
+    // The host app can fetch and transpile outside the page, keeping acorn's
+    // AST out of the web content process; it then hands the result to runScript.
+    if (typeof options.loadModule === "function") {
+      options.loadModule(src);
+      return;
+    }
     const cache = await openCache();
     if (cache) {
       const cached = await cache.match(src);

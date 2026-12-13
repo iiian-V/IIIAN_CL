@@ -8,8 +8,14 @@
 #import "ViewController.h"
 #import "PolyfillsLoader.h"
 #import "LoadingOverlayView.h"
+#import "NativeTranspiler.h"
 
 #import <WebKit/WebKit.h>
+#import <os/proc.h>
+
+/// Where claude.ai's modules are served from; the transpiler resolves relative
+/// imports against it. Must match BASE_URL in patch.js.
+static NSString *const kModuleBaseURL = @"https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1";
 
 /// Number of modules the previous successful launch had to transpile — used to
 /// turn the module counter into a real percentage on every launch but the first.
@@ -55,6 +61,16 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 @property (nonatomic, assign) BOOL showingFailure;
 /// Web process terminations since the page last became ready.
 @property (nonatomic, assign) NSInteger consecutiveCrashes;
+
+@property (nonatomic, strong) NativeTranspiler *nativeTranspiler;
+/// Bumped for every new page, so results meant for a page that is gone are dropped.
+@property (nonatomic, assign) NSInteger pageGeneration;
+@property (nonatomic, assign) NSInteger pendingTranspiles;
+@property (nonatomic, assign) NSInteger modulesRequested;
+@property (nonatomic, assign) NSInteger modulesFromCache;
+@property (nonatomic, assign) NSInteger modulesCompiled;
+@property (nonatomic, assign) NSInteger modulesEvaluated;
+@property (nonatomic, copy, nullable) NSString *currentModule;
 
 @end
 
@@ -136,6 +152,11 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"patchScript"];
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"loadingStatus"];
+    [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"moduleLoader"];
+
+    NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
+    NSString *osVersion = [NSString stringWithFormat:@"%ld.%ld", (long)os.majorVersion, (long)os.minorVersion];
+    self.nativeTranspiler = [[NativeTranspiler alloc] initWithBaseURL:kModuleBaseURL iOSVersion:osVersion];
 
     [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:0 context:NULL];
 
@@ -231,7 +252,9 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 
     NSTimeInterval elapsed = [[NSDate date] timeIntervalSinceDate:self.loadingStartedAt];
 
-    if (elapsed > kLoadingTimeout) {
+    // Compiling a big chunk natively can outlast the timeout on an old device;
+    // it always ends in a result or an error, so wait for it.
+    if (elapsed > kLoadingTimeout && self.pendingTranspiles == 0) {
         NSLog(@"[loading] timed out after %.0fs", kLoadingTimeout);
         // Out of time. If application code did run, the app is most likely just slow
         // — show it rather than accusing it of failing.
@@ -244,7 +267,7 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
         return;
     }
 
-    if (self.pendingScripts > 0) {
+    if (self.pendingScripts > 0 || self.pendingTranspiles > 0) {
         return;
     }
 
@@ -442,6 +465,7 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 #pragma mark - WKNavigationDelegate
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    [self beginPageGeneration];
     if ([self isLoadingOverlayVisible]) {
         [self.loadingOverlay setStage:@"Connecting to claude.ai" detail:webView.URL.host];
         [self noteActivity];
@@ -482,7 +506,9 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [webView.scrollView.refreshControl endRefreshing];
     self.consecutiveCrashes += 1;
-    NSLog(@"[loading] web process terminated (%ld in a row)", (long)self.consecutiveCrashes);
+    NSString *diagnostics = [self moduleDiagnostics];
+    NSLog(@"[loading] web process terminated (%ld in a row)\n%@", (long)self.consecutiveCrashes, diagnostics);
+    [self beginPageGeneration];
 
     [self showLoadingOverlay];
     if (self.showingFailure) {
@@ -506,8 +532,8 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
     }
 
     [self showFailure:@"The web process stopped — the device may have run out of memory."
-              details:@"Each reload continues from the modules already compiled. "
-                      "Closing other apps before reloading frees memory for it."];
+              details:[NSString stringWithFormat:@"Crashed %ld times in a row.\n%@",
+                       (long)self.consecutiveCrashes, diagnostics]];
 }
 
 #pragma mark - WKScriptMessageHandler
@@ -521,6 +547,11 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
             self.consecutiveCrashes = 0;
         }
         [self handleLoadingStatus:message.body];
+        return;
+    }
+
+    if ([message.name isEqualToString:@"moduleLoader"]) {
+        [self handleModuleRequest:message.body];
         return;
     }
 
@@ -538,6 +569,123 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
         return;
     }
 
+    [self evaluateModuleCode:code file:file];
+}
+
+#pragma mark - Native module loading
+
+/// The page asks for a module; the app fetches and transpiles it off the web
+/// process, then evaluates the result into the page.
+- (void)handleModuleRequest:(id)body {
+    if (![body isKindOfClass:NSDictionary.class]) {
+        return;
+    }
+    NSString *src = body[@"src"];
+    if (![src isKindOfClass:NSString.class] || src.length == 0) {
+        return;
+    }
+    NSString *file = [body[@"file"] isKindOfClass:NSString.class] ? body[@"file"] : src.lastPathComponent;
+    NSString *sourceCode = [body[@"code"] isKindOfClass:NSString.class] ? body[@"code"] : nil;
+    NSString *userAgent = [body[@"userAgent"] isKindOfClass:NSString.class] ? body[@"userAgent"] : nil;
+
+    if ([body[@"failed"] boolValue]) {
+        // The page could not download it either.
+        self.pendingTranspiles = MAX(0, self.pendingTranspiles - 1);
+        NSString *detail = [NSString stringWithFormat:@"%@: download failed", file];
+        [self recordErrorMessage:detail];
+        if (self.moduleFailure == nil) {
+            self.moduleFailure = detail;
+        }
+        return;
+    }
+
+    // A message carrying source is the page's answer to a fallback fetch of a
+    // module that was already counted.
+    if (sourceCode == nil) {
+        self.pendingTranspiles += 1;
+        self.modulesRequested += 1;
+    }
+    self.currentModule = file;
+    [self noteActivity];
+    [self noteSiteBuildFromFile:file];
+    if ([self isLoadingOverlayVisible]) {
+        [self.loadingOverlay setStage:[self moduleStageText] detail:file];
+    }
+
+    NSInteger generation = self.pageGeneration;
+    __weak typeof(self) weakSelf = self;
+    [self.nativeTranspiler loadModule:src
+                            userAgent:userAgent
+                           sourceCode:sourceCode
+                           completion:^(NSString *code, NativeModuleSource source,
+                                        BOOL needsPageFetch, NSString *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.pageGeneration) {
+            // The page that asked is gone. The result is cached for the next one.
+            return;
+        }
+        if (needsPageFetch) {
+            NSString *js = [NSString stringWithFormat:
+                            @"window.__iiianFetchModule && window.__iiianFetchModule(%@); 0",
+                            [strongSelf jsonStringLiteral:src]];
+            [strongSelf.webView evaluateJavaScript:js completionHandler:nil];
+            return;
+        }
+
+        strongSelf.pendingTranspiles = MAX(0, strongSelf.pendingTranspiles - 1);
+        [strongSelf noteActivity];
+        if (code == nil) {
+            NSString *detail = [NSString stringWithFormat:@"%@: %@", file, error ?: @"transpile failed"];
+            [strongSelf recordErrorMessage:detail];
+            if (strongSelf.moduleFailure == nil) {
+                strongSelf.moduleFailure = detail;
+            }
+            return;
+        }
+        if (source == NativeModuleSourceCache) {
+            strongSelf.modulesFromCache += 1;
+        } else {
+            strongSelf.modulesCompiled += 1;
+        }
+        [strongSelf evaluateModuleCode:code file:file];
+    }];
+}
+
+- (NSString *)jsonStringLiteral:(NSString *)string {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@[string] options:0 error:nil];
+    NSString *array = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (array.length < 2) {
+        return @"''";
+    }
+    return [array substringWithRange:NSMakeRange(1, array.length - 2)];
+}
+
+/// A new page is starting: results still in flight belong to the old one.
+- (void)beginPageGeneration {
+    self.pageGeneration += 1;
+    self.pendingTranspiles = 0;
+    self.modulesRequested = 0;
+    self.modulesFromCache = 0;
+    self.modulesCompiled = 0;
+    self.modulesEvaluated = 0;
+    self.currentModule = nil;
+}
+
+/// What the last page load got through, for the error screen.
+- (NSString *)moduleDiagnostics {
+    NSMutableString *text = [NSMutableString stringWithFormat:
+        @"Modules: %ld requested · %ld cached · %ld compiled · %ld run · %ld compiling",
+        (long)self.modulesRequested, (long)self.modulesFromCache, (long)self.modulesCompiled,
+        (long)self.modulesEvaluated, (long)self.pendingTranspiles];
+    if (self.currentModule != nil) {
+        [text appendFormat:@"\nLast module: %@", self.currentModule];
+    }
+    [text appendFormat:@"\nApp memory available: %lu MB",
+        (unsigned long)(os_proc_available_memory() / (1024 * 1024))];
+    return text;
+}
+
+- (void)evaluateModuleCode:(NSString *)code file:(nullable NSString *)file {
     [self noteActivity];
     [self noteSiteBuildFromFile:file];
     if ([self isLoadingOverlayVisible]) {
@@ -567,6 +715,7 @@ static const NSInteger kMaxAutomaticCrashReloads = 4;
         }
         [strongSelf noteActivity];
         strongSelf.modulesDone += 1;
+        strongSelf.modulesEvaluated += 1;
         if ([strongSelf isLoadingOverlayVisible]) {
             strongSelf.pendingScripts = MAX(0, strongSelf.pendingScripts - 1);
             [strongSelf.loadingOverlay setStage:[strongSelf moduleStageText] detail:file];
