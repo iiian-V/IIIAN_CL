@@ -29,6 +29,11 @@ static const NSTimeInterval kSettleAfterModuleFailure = 2.5;
 static const NSTimeInterval kMinimumElapsedBeforeErrorScreen = 30.0;
 /// Hard stop: never keep the overlay up longer than this.
 static const NSTimeInterval kLoadingTimeout = 60.0;
+/// The first launch transpiles every module inside the web process, which is what
+/// gets it killed on low-memory devices. Each module is cached as soon as it is
+/// transpiled, so a reload resumes with less left to do: reload by itself this
+/// many times in a row before asking the user.
+static const NSInteger kMaxAutomaticCrashReloads = 4;
 
 @interface ViewController () <WKNavigationDelegate, WKScriptMessageHandler>
 
@@ -48,6 +53,8 @@ static const NSTimeInterval kLoadingTimeout = 60.0;
 @property (nonatomic, assign) NSInteger errorCount;
 @property (nonatomic, copy, nullable) NSString *siteBuild;
 @property (nonatomic, assign) BOOL showingFailure;
+/// Web process terminations since the page last became ready.
+@property (nonatomic, assign) NSInteger consecutiveCrashes;
 
 @end
 
@@ -350,6 +357,7 @@ static const NSTimeInterval kLoadingTimeout = 60.0;
         }
         [strongSelf.loadingOverlay resetToLoading];
         [strongSelf.loadingOverlay setStage:@"Connecting to claude.ai" detail:nil];
+        strongSelf.consecutiveCrashes = 0;
         strongSelf.lastErrorMessage = nil;
         [strongSelf resetLoadingProgress];
         [strongSelf.webView reload];
@@ -473,9 +481,33 @@ static const NSTimeInterval kLoadingTimeout = 60.0;
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [webView.scrollView.refreshControl endRefreshing];
+    self.consecutiveCrashes += 1;
+    NSLog(@"[loading] web process terminated (%ld in a row)", (long)self.consecutiveCrashes);
+
     [self showLoadingOverlay];
+    if (self.showingFailure) {
+        [self.loadingOverlay resetToLoading];
+    }
+
+    if (self.consecutiveCrashes <= kMaxAutomaticCrashReloads) {
+        NSString *detail = [NSString stringWithFormat:@"Out of memory · retry %ld of %ld",
+                            (long)self.consecutiveCrashes, (long)kMaxAutomaticCrashReloads];
+        [self.loadingOverlay setStage:@"Resuming from cache" detail:detail];
+        self.lastErrorMessage = nil;
+        self.errorCount = 0;
+        [self resetLoadingProgress];
+        // Give the system a moment to reclaim the dead process's memory first.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf.webView reload];
+        });
+        return;
+    }
+
     [self showFailure:@"The web process stopped — the device may have run out of memory."
-              details:nil];
+              details:@"Each reload continues from the modules already compiled. "
+                      "Closing other apps before reloading frees memory for it."];
 }
 
 #pragma mark - WKScriptMessageHandler
@@ -484,6 +516,10 @@ static const NSTimeInterval kLoadingTimeout = 60.0;
       didReceiveScriptMessage:(WKScriptMessage *)message
 {
     if ([message.name isEqualToString:@"loadingStatus"]) {
+        if ([message.body isKindOfClass:NSDictionary.class] &&
+            [message.body[@"stage"] isEqual:@"ready"]) {
+            self.consecutiveCrashes = 0;
+        }
         [self handleLoadingStatus:message.body];
         return;
     }
@@ -509,15 +545,13 @@ static const NSTimeInterval kLoadingTimeout = 60.0;
         [self.loadingOverlay setStage:[self moduleStageText] detail:file];
     }
 
-    NSString *wrapped = [NSString stringWithFormat:@"%@\n;'ok'", code];
+    NSString *wrapped = [code stringByAppendingString:@"\n;'ok'"]; // always return a serializable value
+    code = nil;
 
     __weak typeof(self) weakSelf = self;
     [self.webView evaluateJavaScript:wrapped completionHandler:^(id res, NSError *err) {
-        if (err) {
-            NSLog(@"[evaluateJavaScript]: fail %@", code);
-        } else {
-            NSLog(@"[evaluateJavaScript]: success"); // always return a serializable value
-        }
+        // Log the file name, not the source: a module can be megabytes long.
+        NSLog(@"[evaluateJavaScript]: %@ %@", err ? @"fail" : @"success", file ?: @"module");
 
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf) {

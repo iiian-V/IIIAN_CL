@@ -1,0 +1,31 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The source zip ships Polyfills as an empty submodule folder.
+      - name: Fetch Polyfills
+        run: |
+          if [ ! -f "Polyfills/layout/Library/Application Support/Polyfills/polyfills.js" ]; then
+            rm -rf Polyfills
+            git clone --depth 1 https://github.com/PoomSmart/Polyfills.git Polyfills
+          fi
+          ls "Polyfills/layout/Library/Application Support/Polyfills"
+
+      - name: Build unsigned IPA
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeLegacy-ipa
+          path: build/output/ClaudeLegacy.ipa

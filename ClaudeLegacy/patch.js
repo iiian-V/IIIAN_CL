@@ -103,6 +103,9 @@
   try {
     window.LegacyTranspiler.init({
       BASE_URL,
+      // Emit code without indentation: smaller strings in the page, over the
+      // native bridge and in the cache.
+      minify: true,
       runScript: (code, src) => {
         window.webkit.messageHandlers.patchScript.postMessage({
           code: code,

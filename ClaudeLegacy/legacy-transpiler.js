@@ -8392,18 +8392,40 @@ var LegacyTranspiler = (() => {
     }
     console.warn("[cache miss]", src);
     const r = await fetch(src);
-    const code = await r.text();
-    const patchedScript = transpile(src, code);
-    if (cache) {
-      cache.put(src, new Response(patchedScript));
-    }
+    let code = await r.text();
+    // One transpile at a time: each acorn AST is many times the size of its
+    // source, and several big chunks parsed back to back is what gets the web
+    // content process killed on low-memory devices.
+    const patchedScript = await enqueueTranspile(async () => {
+      const out = transpile(src, code);
+      code = null;
+      if (cache) {
+        // Wait for the write: if the process is killed later in this launch,
+        // the next attempt starts from what was already cached.
+        try {
+          await cache.put(src, new Response(out));
+        } catch {
+        }
+      }
+      return out;
+    });
     options.runScript(patchedScript, src);
+  }
+  var _transpileQueue = Promise.resolve();
+  function _yieldToGC() {
+    return new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  function enqueueTranspile(task) {
+    const run = _transpileQueue.then(task);
+    _transpileQueue = run.then(_yieldToGC, _yieldToGC);
+    return run;
   }
   function init(o) {
     options = o;
   }
   function exportModule(source, exports) {
-    console.log("[exportModule] ".concat(source, " \u2192"), exports);
+    // Log the name only: a logged object stays referenced by the console buffer.
+    console.log("[exportModule] ".concat(source));
     if (_moduleExports[source]) {
       Object.assign(_moduleExports[source], exports);
     } else {
