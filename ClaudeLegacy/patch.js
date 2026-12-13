@@ -164,22 +164,65 @@
     return;
   }
 
+  // "https://…/claude-ai/v2" for BASE_URL "https://…/claude-ai/v2/assets/v1".
+  const ASSET_ROOT = BASE_URL.replace(/\/assets\/v\d+$/, "");
+  const isAppModule = (url) =>
+    typeof url === "string" && url.indexOf(BASE_URL) === 0 && /\.js(\?|#|$)/.test(url);
+
+  // Modules the page says it will need soon. The app compiles them in the
+  // background once the page is up, so opening a chat later reads them from its
+  // cache instead of compiling them while you wait.
+  const prefetched = new Set();
+  const prefetch = (url) => {
+    if (!nativeLoader || !isAppModule(url) || prefetched.has(url)) return;
+    prefetched.add(url);
+    try {
+      nativeLoader.postMessage({ prefetch: url });
+    } catch (e) {}
+  };
+  const prefetchListed = () => {
+    // claude.ai lists chunks for later in JSON script tags ("/assets/v1/…").
+    document.querySelectorAll('script[type="application/json"][id$="-files"]').forEach((node) => {
+      try {
+        const list = JSON.parse(node.textContent || "[]");
+        if (!Array.isArray(list)) return;
+        list.forEach((path) => {
+          if (typeof path === "string" && /\.js$/.test(path)) {
+            prefetch(path.charAt(0) === "/" ? ASSET_ROOT + path : ASSET_ROOT + "/" + path);
+          }
+        });
+      } catch (e) {}
+    });
+  };
+  document.addEventListener("DOMContentLoaded", prefetchListed);
+
+  // The app's own entry used to be `index-<hash>.js`; it is now a module script
+  // such as `shared-960-<hash>.js`. Either way it must not run untranspiled.
+  const isEntryScript = (node) =>
+    node.src.includes("index") || (node.type === "module" && isAppModule(node.src));
+
   const observer = new MutationObserver((mutations) => {
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
-        if (node.tagName === "SCRIPT" && node.src && node.src.includes('index')) {
+        if (node.tagName === "SCRIPT" && node.src && isEntryScript(node)) {
           node.type = "javascript/blocked";
           const src = node.src;
-          try {
-            window.LegacyTranspiler.loadCode(src)
-          } catch (e) {
-            // The entry chunk is blocked at this point, so failing here means
-            // nothing will ever render.
+          // The entry chunk is blocked at this point, so failing here means
+          // nothing will ever render.
+          const fail = (e) =>
             reportError(
               "Failed to transpile " + shortName(src) + ": " + (e && e.message ? e.message : e),
               true
             );
+          try {
+            Promise.resolve(window.LegacyTranspiler.loadCode(src)).catch(fail);
+          } catch (e) {
+            fail(e);
           }
+        } else if (node.tagName === "LINK" && node.rel === "modulepreload") {
+          // Leave the link alone (the page waits for its load event) but let the
+          // app prepare the transpiled module too.
+          prefetch(node.href);
         }
       }
     }

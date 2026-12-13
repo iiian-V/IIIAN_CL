@@ -9,6 +9,7 @@
 #import "PolyfillsLoader.h"
 #import "LoadingOverlayView.h"
 #import "NativeTranspiler.h"
+#import "NotificationBridge.h"
 
 #import <WebKit/WebKit.h>
 #import <os/proc.h>
@@ -17,6 +18,25 @@
 /// Where claude.ai's modules are served from; the transpiler resolves relative
 /// imports against it. Must match BASE_URL in patch.js.
 static NSString *const kModuleBaseURL = @"https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1";
+
+/// claude.ai's server answers iOS before 16.4 with a "This device's software is
+/// out of date" page instead of the app, judging by the User-Agent alone. The
+/// web view therefore introduces itself as Safari 16.4; what 16.4 has and the
+/// real WebKit lacks is supplied by the transpiler (given the real version) and
+/// the polyfills.
+static NSString *const kSafari164UserAgent =
+    @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 "
+     "(KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1";
+
+/// claude.ai still notices the older WebKit and shows "This device's software is
+/// out of date" above the composer. Closing it stores this key in sessionStorage
+/// (so it comes back in every new session); store it before the page starts.
+static NSString *const kDismissOutdatedNoticeScript =
+    @"try{sessionStorage.setItem('unsupported-browser-notice-dismissed','1')}catch(e){}";
+
+/// Prefetching starts when the page reports it is ready, or this long after it
+/// finished loading if no ready signal comes.
+static const NSTimeInterval kPrefetchFallbackDelay = 15.0;
 
 /// Number of modules the previous successful launch had to transpile — used to
 /// turn the module counter into a real percentage on every launch but the first.
@@ -97,6 +117,28 @@ static NSString *const kTraceScript =
          "if(x.tagName==='SCRIPT'){post('script '+(x.src?short(x.src):'inline '+(x.textContent||'').length+'B')+(x.type?' ['+x.type+']':''))}"
          "else if(x.tagName==='LINK'&&x.rel&&x.rel!=='stylesheet'&&x.rel!=='icon'){post('link '+x.rel+' '+short(x.href))}"
        "}}}).observe(document.documentElement||document,{childList:true,subtree:true});"
+    "})();";
+
+/// WebKit before iOS 17 crashes laying out CSS subgrid nested in a grid through a
+/// flex item (WebCore::GridIterator::nextGridItem, EXC_BREAKPOINT). claude.ai's
+/// login page does exactly that (`li.grid-cols-subgrid` in its pricing list), so
+/// the web process died on the first layout, before any script ran.
+/// A subgrid takes its tracks and gaps from its parent; `inherit` copies the
+/// parent's track list, which is the same layout when the subgrid spans all of
+/// the parent's tracks. The style is put back if the page removes it.
+static NSString *const kSubgridFixScript =
+    @"(function(){"
+     "var id='iiiancli-subgrid-fix';"
+     "var css='[class*=\"grid-cols-subgrid\"],[class*=\"grid-template-columns:subgrid\"]{grid-template-columns:inherit!important}'"
+       "+'[class*=\"grid-rows-subgrid\"],[class*=\"grid-template-rows:subgrid\"]{grid-template-rows:inherit!important}'"
+       "+':where([class*=\"grid-cols-subgrid\"],[class*=\"grid-template-columns:subgrid\"]){column-gap:inherit}'"
+       "+':where([class*=\"grid-rows-subgrid\"],[class*=\"grid-template-rows:subgrid\"]){row-gap:inherit}';"
+     "var add=function(){if(document.getElementById(id))return;"
+       "var s=document.createElement('style');s.id=id;s.textContent=css;"
+       "(document.head||document.documentElement).appendChild(s)};"
+     "add();"
+     "new MutationObserver(function(){if(!document.getElementById(id))add()})"
+       ".observe(document.documentElement||document,{childList:true,subtree:true});"
     "})();";
 
 /// Most recent page events kept for the crash screen.
@@ -233,10 +275,15 @@ static const NSUInteger kTraceEntriesShown = 8;
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"patchScript"];
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"loadingStatus"];
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"moduleLoader"];
+    [[NotificationBridge shared] attachToWebView:_webView];
 
     NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
     NSString *osVersion = [NSString stringWithFormat:@"%ld.%ld", (long)os.majorVersion, (long)os.minorVersion];
     self.nativeTranspiler = [[NativeTranspiler alloc] initWithBaseURL:kModuleBaseURL iOSVersion:osVersion];
+
+    if (os.majorVersion < 16 || (os.majorVersion == 16 && os.minorVersion < 4)) {
+        _webView.customUserAgent = kSafari164UserAgent;
+    }
 
     [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:0 context:NULL];
 
@@ -264,6 +311,20 @@ static const NSUInteger kTraceEntriesShown = 8;
     [controller addUserScript:[[WKUserScript alloc] initWithSource:kTraceScript
                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                   forMainFrameOnly:YES]];
+    if ([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion < 17) {
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:kSubgridFixScript
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:NO]];
+    }
+    if (_webView.customUserAgent.length > 0) {
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:kDismissOutdatedNoticeScript
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:YES]];
+    }
+    // Before the transpiler, which locks window.fetch: notifications.js watches
+    // replies through it.
+    [controller addUserScript:[[NotificationBridge shared] permissionUserScript]];
+    [self injectScriptNamed:@"notifications"];
     [self injectIOSVersion];
     [self injectCustomCSS];
     if (transpiler) {
@@ -616,6 +677,14 @@ static const NSUInteger kTraceEntriesShown = 8;
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [webView.scrollView.refreshControl endRefreshing];
+    if (!self.diagnosticsRunning) {
+        [[NotificationBridge shared] pageDidFinishLoading];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPrefetchFallbackDelay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf.nativeTranspiler startPrefetching];
+        });
+    }
     [self addTrace:@"navigation finished"];
 
     if (self.diagnosticsRunning) {
@@ -692,9 +761,9 @@ static const NSUInteger kTraceEntriesShown = 8;
     self.bisectResult = nil;
     // The verdict reads these by position: keep the order.
     self.diagQueue = [@[
-        [DiagStep named:@"test page, nothing injected" claude:NO transpiler:NO polyfills:nil],
+        [DiagStep named:@"test page, grid fix only" claude:NO transpiler:NO polyfills:nil],
         [DiagStep named:@"test page, all scripts" claude:NO transpiler:YES polyfills:all],
-        [DiagStep named:@"claude.ai, nothing injected" claude:YES transpiler:NO polyfills:nil],
+        [DiagStep named:@"claude.ai, grid fix only" claude:YES transpiler:NO polyfills:nil],
         [DiagStep named:@"claude.ai, polyfills only" claude:YES transpiler:NO polyfills:all],
         [DiagStep named:@"claude.ai, transpiler only" claude:YES transpiler:YES polyfills:nil],
         [DiagStep named:@"claude.ai, all scripts" claude:YES transpiler:YES polyfills:all],
@@ -869,7 +938,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     DiagStep *everything = self.diagDone[5];
 
     if (testBare.crashed) return @"WebKit crashes even on a blank page.";
-    if (bare.crashed) return @"claude.ai crashes this WebKit with nothing injected: the site, not the app's scripts.";
+    if (bare.crashed) return @"claude.ai crashes this WebKit even with only the grid fix: the site, not the app's scripts.";
     if (self.bisectResult != nil) return self.bisectResult;
     if (testAll.crashed) return @"The injected scripts crash even a blank page.";
     if (polyfillsOnly.crashed && transpilerOnly.crashed) return @"Polyfills and transpiler each crash claude.ai.";
@@ -965,6 +1034,7 @@ static const NSUInteger kTraceEntriesShown = 8;
             [self addTrace:@"patch.js running"];
         }
         if ([stage isEqual:@"ready"]) {
+            [self.nativeTranspiler startPrefetching];
             self.consecutiveCrashes = 0;
             [self addTrace:@"ready"];
             if (self.diagnosticsRunning) {
@@ -1007,6 +1077,12 @@ static const NSUInteger kTraceEntriesShown = 8;
 /// process, then evaluates the result into the page.
 - (void)handleModuleRequest:(id)body {
     if (![body isKindOfClass:NSDictionary.class]) {
+        return;
+    }
+    NSString *prefetch = body[@"prefetch"];
+    if ([prefetch isKindOfClass:NSString.class] && prefetch.length > 0) {
+        // A module the page will want soon: compile it in the background.
+        [self.nativeTranspiler prefetchModule:prefetch userAgent:self.webView.customUserAgent];
         return;
     }
     NSString *src = body[@"src"];

@@ -6077,6 +6077,43 @@ var LegacyTranspiler = (() => {
     YieldExpression: 2,
     RestElement: 1
   };
+  // Whether an expression, printed without parentheses, would start with "{".
+  function arrowBodyStartsWithBrace(node) {
+    while (node) {
+      switch (node.type) {
+        case "ObjectExpression":
+        case "ObjectPattern":
+          return true;
+        case "AssignmentExpression":
+        case "BinaryExpression":
+        case "LogicalExpression":
+          node = node.left;
+          break;
+        case "MemberExpression":
+          node = node.object;
+          break;
+        case "CallExpression":
+          node = node.callee;
+          break;
+        case "ChainExpression":
+          node = node.expression;
+          break;
+        case "ConditionalExpression":
+          node = node.test;
+          break;
+        case "TaggedTemplateExpression":
+          node = node.tag;
+          break;
+        case "UpdateExpression":
+          if (node.prefix) return false;
+          node = node.argument;
+          break;
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
   function formatSequence(state, nodes) {
     const { generator } = state;
     state.write("(");
@@ -6621,9 +6658,11 @@ var LegacyTranspiler = (() => {
         }
       }
       state.write(" => ");
-      if (node.body.type[0] === "O") {
+      if (node.body.type !== "BlockStatement" && arrowBodyStartsWithBrace(node.body)) {
+        // A concise body that would begin with "{" is read as a block:
+        // `e => ({a} = e)` must keep its parentheses.
         state.write("(");
-        this.ObjectExpression(node.body, state);
+        this[node.body.type](node.body, state);
         state.write(")");
       } else {
         this[node.body.type](node.body, state);

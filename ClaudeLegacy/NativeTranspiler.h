@@ -12,12 +12,15 @@ typedef NS_ENUM(NSInteger, NativeModuleSource) {
     NativeModuleSourceCompiled,
 };
 
-/// Fetches and transpiles claude.ai modules in the app process instead of the web
-/// content process. Parsing a multi-megabyte chunk with acorn builds an AST many
-/// times its size; done inside the page, that gets the web process killed on
-/// low-memory devices. Here it runs in its own JSContext, one module at a time,
-/// and every result is written to disk at once, so a web process crash loses none
-/// of the work already done.
+/// Downloads and transpiles claude.ai modules in the app, off the web view's
+/// main thread: transpiling hundreds of modules inside the page froze it for
+/// hundreds of milliseconds at a time. Two JavaScriptCore contexts work in
+/// parallel and every result is cached on disk, keyed by the module URL (the
+/// URLs carry content hashes) and the transpiler build.
+///
+/// Modules the page will need later can be prefetched: they are compiled at low
+/// priority once -startPrefetching is called, so opening a chat finds them in
+/// the cache. A module the page asks for jumps ahead of every prefetch.
 @interface NativeTranspiler : NSObject
 
 - (instancetype)initWithBaseURL:(NSString *)baseURL iOSVersion:(NSString *)iOSVersion;
@@ -33,6 +36,16 @@ typedef NS_ENUM(NSInteger, NativeModuleSource) {
                              NativeModuleSource source,
                              BOOL needsPageFetch,
                              NSString *_Nullable error))completion;
+
+/// Remembers a module to compile ahead of time. Nothing runs before
+/// -startPrefetching.
+- (void)prefetchModule:(NSString *)src userAgent:(nullable NSString *)userAgent;
+
+/// Starts compiling the remembered modules, and any prefetched from now on.
+- (void)startPrefetching;
+
+/// Number of modules compiled ahead of time so far, for diagnostics.
+@property (atomic, readonly) NSInteger prefetchedCount;
 
 @end
 
