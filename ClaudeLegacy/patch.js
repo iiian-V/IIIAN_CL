@@ -196,6 +196,26 @@
   };
   document.addEventListener("DOMContentLoaded", prefetchListed);
 
+  // claude.ai preloads each part of a page with <link rel=modulepreload> and waits
+  // for its load event before going on. WebKit before iOS 17 ignores that rel, so
+  // the event never comes and every page change (opening Claude Code above all)
+  // sat until the site's stall watchdog gave up, 5-7 seconds later. The module
+  // itself still arrives through the app, so tell the page it is ready.
+  const nativeModulePreload = (() => {
+    try {
+      const relList = document.createElement("link").relList;
+      return !!(relList && relList.supports && relList.supports("modulepreload"));
+    } catch (e) {
+      return false;
+    }
+  })();
+  const announced = new WeakSet();
+  const announceModulePreload = (link) => {
+    if (nativeModulePreload || announced.has(link)) return;
+    announced.add(link);
+    setTimeout(() => link.dispatchEvent(new Event("load")), 0);
+  };
+
   // The app's own entry used to be `index-<hash>.js`; it is now a module script
   // such as `shared-960-<hash>.js`. Either way it must not run untranspiled.
   const isEntryScript = (node) =>
@@ -220,9 +240,9 @@
             fail(e);
           }
         } else if (node.tagName === "LINK" && node.rel === "modulepreload") {
-          // Leave the link alone (the page waits for its load event) but let the
-          // app prepare the transpiled module too.
+          // Let the app prepare the transpiled module too.
           prefetch(node.href);
+          announceModulePreload(node);
         }
       }
     }
