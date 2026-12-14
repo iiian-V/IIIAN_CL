@@ -141,6 +141,23 @@ static NSString *const kSubgridFixScript =
        ".observe(document.documentElement||document,{childList:true,subtree:true});"
     "})();";
 
+/// The Popover polyfill puts its stand-in for the browser's popover defaults
+/// (a medium solid border, padding, Canvas background) in `@layer popover-polyfill`,
+/// declared after the site's layers, so it beats the site's own reset and the empty
+/// toast region shows as a black bar above the composer whenever it opens. Declaring
+/// that layer first makes it the weakest, where real browser defaults sit.
+static NSString *const kPopoverLayerOrderScript =
+    @"(function(){"
+     "var id='iiiancli-layer-order';"
+     "var add=function(){if(document.getElementById(id))return;"
+       "var r=document.documentElement;if(!r)return;"
+       "var s=document.createElement('style');s.id=id;s.textContent='@layer popover-polyfill;';"
+       "r.insertBefore(s,r.firstChild)};"
+     "add();"
+     "new MutationObserver(function(){if(!document.getElementById(id))add()})"
+       ".observe(document.documentElement||document,{childList:true,subtree:true});"
+    "})();";
+
 /// Most recent page events kept for the crash screen.
 static const NSUInteger kMaxTraceEntries = 40;
 static const NSUInteger kTraceEntriesShown = 8;
@@ -313,6 +330,9 @@ static const NSUInteger kTraceEntriesShown = 8;
                                                   forMainFrameOnly:YES]];
     if ([[NSProcessInfo processInfo] operatingSystemVersion].majorVersion < 17) {
         [controller addUserScript:[[WKUserScript alloc] initWithSource:kSubgridFixScript
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:NO]];
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:kPopoverLayerOrderScript
                                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                       forMainFrameOnly:NO]];
     }
