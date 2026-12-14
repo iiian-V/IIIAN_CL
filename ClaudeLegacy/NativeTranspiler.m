@@ -519,7 +519,11 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
         // Its own process pool: its own process, so the workers run in parallel
         // with each other and with the page.
         config.processPool = [[WKProcessPool alloc] init];
-        config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+        // The default store, like the page's. These views never touch the
+        // network, but a non-persistent store made at launch kept the saved
+        // cookies from loading before the page's first request: every launch
+        // came up signed out.
+        config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
         WebTranspileWorker *worker = [[WebTranspileWorker alloc] init];
         // 1x1 and behind everything: WebKit treats a web view outside a window,
         // or hidden, as not visible and may suspend its process.
