@@ -3,7 +3,7 @@
 //  ClaudeLegacy
 //
 
-#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -14,8 +14,8 @@ typedef NS_ENUM(NSInteger, NativeModuleSource) {
 
 /// Downloads and transpiles claude.ai modules in the app, off the web view's
 /// main thread: transpiling hundreds of modules inside the page froze it for
-/// hundreds of milliseconds at a time. Two JavaScriptCore contexts work in
-/// parallel and every result is cached on disk, keyed by the module URL (the
+/// hundreds of milliseconds at a time. Hidden web views (or, as a fallback,
+/// JavaScriptCore contexts) work in parallel and every result is cached on disk, keyed by the module URL (the
 /// URLs carry content hashes) and the transpiler build.
 ///
 /// Modules the page will need later can be prefetched: they are compiled at low
@@ -24,6 +24,12 @@ typedef NS_ENUM(NSInteger, NativeModuleSource) {
 @interface NativeTranspiler : NSObject
 
 - (instancetype)initWithBaseURL:(NSString *)baseURL iOSVersion:(NSString *)iOSVersion;
+
+/// Starts hidden web views that transpile with JIT, 10-20x faster than the
+/// JavaScriptCore contexts apps get (no JIT there). They sit behind everything in
+/// `view` so WebKit keeps their processes running. Until they are up, or if they
+/// fail, transpiling falls back to the contexts. Main thread only.
+- (void)attachWebWorkersToView:(UIView *)view;
 
 /// Results are delivered on the main queue.
 /// `code` is the transpiled module, or nil with `error` set.

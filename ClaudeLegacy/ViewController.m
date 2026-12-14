@@ -297,6 +297,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     NSOperatingSystemVersion os = [[NSProcessInfo processInfo] operatingSystemVersion];
     NSString *osVersion = [NSString stringWithFormat:@"%ld.%ld", (long)os.majorVersion, (long)os.minorVersion];
     self.nativeTranspiler = [[NativeTranspiler alloc] initWithBaseURL:kModuleBaseURL iOSVersion:osVersion];
+    [self.nativeTranspiler attachWebWorkersToView:self.view];
 
     if (os.majorVersion < 16 || (os.majorVersion == 16 && os.minorVersion < 4)) {
         _webView.customUserAgent = kSafari164UserAgent;
