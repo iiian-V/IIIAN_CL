@@ -1,33 +1,45 @@
-# Claude Legacy
+# IIIANCLI
 
-> Run [Claude](https://claude.ai) on older iOS versions — no iOS 18 required.
+> 구형 iOS용 [Claude](https://claude.ai) · Claude Code 앱
 
-The official Claude app from Anthropic requires **iOS 18**. The claude.ai website works starting from **iOS 16.4**. This project goes further, bringing Claude to **iOS 15** and potentially earlier.
+## 출처
 
-<p align="center">
-  <img src="assets/screenshot_1.PNG" width="300" alt="Claude running on iOS 15"/>
-</p>
+- 기반: [mgefimov/claude-legacy-ios](https://github.com/mgefimov/claude-legacy-ios) (Claude Legacy) 1.0.12
+- 원 제작자의 오픈소스 명시
+- 소스·IPA 재배포: 원 제작자 메일 허락
+- 원본 구조·아이디어: 원 제작자 소유
 
-## How It Works
+## 주요 변경 사항
 
-Claude Legacy is a lightweight native iOS app that wraps claude.ai in a `WKWebView` and injects a JavaScript patch at page load. The patch rewrites incompatible ES2022+ syntax (like class static initialization blocks) that older Safari versions can't parse, allowing the site to load and run normally.
+- **Claude Code 진입 렉 개선:** iOS 17 미만의 화면 전환 멈춤 해결. 입력창 준비 약 19~33초 → 약 4.5초 (iPhone 14 Pro, iOS 16.1.2)
+- **변환 캐시:** 앱 내부 모듈 변환 및 캐시. 두 번째 실행부터 빠른 로드
+- **최초 진입 개선:** 숨겨진 웹뷰(JIT)를 통한 변환 가속. 기기 전체 진입 시간 측정 전
+- **iOS 16.1 대응:** 웹 프로세스 크래시, "소프트웨어가 오래되었습니다" 안내 페이지, 입력창 위 검은 막대 수정
+- **알림:** 백그라운드 상태에서 답변 완료 시 알림. 미검증
 
-## Dependencies
-- [legacy-transpiler](https://github.com/mgefimov/legacy-transpiler) - Fast runtime transpiler for unsupported JS syntax
-- [Polyfills](https://github.com/PoomSmart/Polyfills) - Polyfills for unsupported JS api
+## 설치
 
-## Installation
+1. [GitHub Actions](https://github.com/iiian-V/IIIAN_CL/actions)의 최신 `IIIANCLI` 아티팩트 다운로드
+2. [TrollStore](https://github.com/opa334/TrollStore) 또는 사이드로딩([AltStore](https://altstore.io), [Sideloadly](https://sideloadly.io) 등)으로 설치
 
-1. Download the latest `.ipa` from [Releases](https://github.com/mgefimov/claude-legacy-ios/releases)
-2. Install using [TrollStore](https://github.com/opa334/TrollStore) or any other sideloading method (e.g. [AltStore](https://altstore.io), [Sideloadly](https://sideloadly.io))
+※ 최초 실행 시 모듈 변환으로 인한 지연. 이후 캐시 사용
 
-## Compatibility
+## 빌드
 
-| Device | iOS Version | Status |
-|--------|-------------|--------|
-| iPhone 13 | 15.5 | ✅ Verified |
-| iPad 7 | 13.5.1 | ⚠️ UI issues, a bit slow |
+- `main` 푸시 시 GitHub Actions에서 서명되지 않은 IPA 생성
+- 빌드마다 버전 자동 증가
+- macOS: `./build.sh`
 
-## Alternatives
+## 호환성
 
-- [reynard-browser](https://github.com/minh-ton/reynard-browser) — a Gecko-based web browser for iOS 13+. It uses Firefox's engine instead of the outdated WebKit bundled with older iOS, so modern sites like claude.ai load again.
+| 기기 | iOS | 상태 |
+|------|-----|------|
+| iPhone 14 Pro | 16.1.2 | ✅ 확인 |
+| iPhone 13 | 15.5 | ✅ 확인 (원본 프로젝트) |
+| iPad 7 | 13.5.1 | ⚠️ UI 문제, 다소 느림 (원본 프로젝트) |
+
+## 사용한 프로젝트
+
+- [claude-legacy-ios](https://github.com/mgefimov/claude-legacy-ios): 원본 앱
+- [legacy-transpiler](https://github.com/mgefimov/legacy-transpiler): 자바스크립트 문법 변환기
+- [Polyfills](https://github.com/PoomSmart/Polyfills): 자바스크립트 API 폴리필
