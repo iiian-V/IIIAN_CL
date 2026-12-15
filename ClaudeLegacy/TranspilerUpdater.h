@@ -29,6 +29,12 @@ typedef NS_ENUM(NSInteger, TranspilerUpdateResult) {
 @property (nonatomic, readonly, nullable) NSString *currentSource;
 @property (nonatomic, readonly) NSInteger currentRevision;
 
+/// Called on the main queue when a newer revision starts downloading, with the
+/// download's progress, so the app can show it.
+@property (nonatomic, copy, nullable) void (^downloadStarted)(NSInteger fromRevision,
+                                                              NSInteger toRevision,
+                                                              NSProgress *progress);
+
 /// Asks GitHub for a newer revision. Checks in flight are shared. The
 /// completion runs on the main queue; `detail` says what went wrong.
 - (void)checkForUpdate:(void (^)(TranspilerUpdateResult result, NSString *_Nullable detail))completion;

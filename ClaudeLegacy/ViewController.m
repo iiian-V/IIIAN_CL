@@ -11,6 +11,7 @@
 #import "NativeTranspiler.h"
 #import "NotificationBridge.h"
 #import "TranspilerUpdater.h"
+#import "TranspilerUpdateBanner.h"
 
 #import <WebKit/WebKit.h>
 #import <os/proc.h>
@@ -180,6 +181,10 @@ static const NSTimeInterval kMountRecheck = 3.0;
 static const NSTimeInterval kMountQuietBeforeVerdict = 8.0;
 /// ...unless loading has gone on this long regardless.
 static const NSTimeInterval kMountGiveUp = 90.0;
+/// While the update banner is up, look this often so it can say "done" promptly.
+static const NSTimeInterval kMountCheckWhileUpdating = 1.0;
+/// Share of the banner's bar for the download; the reload fills the rest.
+static const float kBannerDownloadShare = 0.3f;
 
 /// Most recent page events kept for the crash screen.
 static const NSUInteger kMaxTraceEntries = 40;
@@ -242,6 +247,12 @@ static const NSUInteger kTraceEntriesShown = 8;
 /// The first error the current page reported, shown in the alert.
 @property (nonatomic, copy, nullable) NSString *firstPageError;
 @property (nonatomic, assign) BOOL handlingUnmountedPage;
+/// Progress card for a transpiler download and the reload that applies it.
+@property (nonatomic, strong, nullable) TranspilerUpdateBanner *updateBanner;
+@property (nonatomic, strong, nullable) NSTimer *bannerTimer;
+@property (nonatomic, strong, nullable) NSProgress *bannerDownload;
+/// The page is reloading with a newer transpiler; done once the app mounts.
+@property (nonatomic, assign) BOOL applyingUpdate;
 
 @end
 
@@ -356,14 +367,27 @@ static const NSUInteger kTraceEntriesShown = 8;
                                              selector:@selector(appDidBecomeActive)
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
+    __weak typeof(self) weakSelf = self;
+    [TranspilerUpdater shared].downloadStarted = ^(NSInteger from, NSInteger to, NSProgress *progress) {
+        [weakSelf showDownloadBannerFrom:from to:to progress:progress];
+    };
     // A newer transpiler on GitHub is used right away unless the page is
     // already up and working; then it waits for the next launch.
-    __weak typeof(self) weakSelf = self;
     [[TranspilerUpdater shared] checkForUpdate:^(TranspilerUpdateResult result, NSString *detail) {
         typeof(self) strongSelf = weakSelf;
-        if (strongSelf && result == TranspilerUpdateResultUpdated &&
-            !strongSelf.appMounted && !strongSelf.diagnosticsRunning) {
+        if (!strongSelf) {
+            return;
+        }
+        if (result != TranspilerUpdateResultUpdated) {
+            [strongSelf hideUpdateBanner];
+        } else if (!strongSelf.appMounted && !strongSelf.diagnosticsRunning) {
             [strongSelf applyTranspilerUpdate];
+        } else {
+            [strongSelf stopBannerTimer];
+            [strongSelf.updateBanner finishWithTitle:@"다음 실행 때 적용돼요"
+                                              detail:[NSString stringWithFormat:@"r%ld",
+                                                      (long)[TranspilerUpdater shared].currentRevision]];
+            strongSelf.updateBanner = nil;
         }
     }];
 
@@ -378,6 +402,7 @@ static const NSUInteger kTraceEntriesShown = 8;
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [_bannerTimer invalidate];
     [_settleTimer invalidate];
     [_webView removeObserver:self forKeyPath:@"estimatedProgress"];
 }
@@ -780,7 +805,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     }
 
     self.navigationFinished = YES;
-    [self scheduleMountCheckAfter:kMountFirstCheck];
+    [self scheduleMountCheckAfter:self.applyingUpdate ? kMountCheckWhileUpdating : kMountFirstCheck];
     if ([self isLoadingOverlayVisible] && self.modulesDone == 0) {
         [self.loadingOverlay setStage:@"Starting Claude" detail:nil];
         [self.loadingOverlay setProgress:0.28 animated:YES];
@@ -1398,6 +1423,7 @@ static const NSUInteger kTraceEntriesShown = 8;
         }
         if ([value isEqual:@"ok"]) {
             strongSelf.appMounted = YES;
+            [strongSelf finishUpdateBannerIfApplying];
             return;
         }
         if (![value isEqual:@"stuck"]) {
@@ -1411,7 +1437,7 @@ static const NSUInteger kTraceEntriesShown = 8;
         NSTimeInterval elapsed = -[strongSelf.pageStartedAt timeIntervalSinceNow];
         BOOL working = strongSelf.pendingTranspiles > 0 || quiet < kMountQuietBeforeVerdict;
         if (!active || (working && elapsed < kMountGiveUp)) {
-            [strongSelf scheduleMountCheckAfter:kMountRecheck];
+            [strongSelf scheduleMountCheckAfter:strongSelf.applyingUpdate ? kMountCheckWhileUpdating : kMountRecheck];
             return;
         }
         [strongSelf appDidNotMount];
@@ -1426,6 +1452,11 @@ static const NSUInteger kTraceEntriesShown = 8;
     }
     self.handlingUnmountedPage = YES;
     NSLog(@"[transpiler-update] claude.ai did not start (%@)", self.firstPageError ?: @"no error reported");
+    if (self.applyingUpdate) {
+        // The new transpiler did not get the app up either.
+        self.applyingUpdate = NO;
+        [self hideUpdateBanner];
+    }
     __weak typeof(self) weakSelf = self;
     [[TranspilerUpdater shared] checkForUpdate:^(TranspilerUpdateResult result, NSString *detail) {
         typeof(self) strongSelf = weakSelf;
@@ -1436,6 +1467,7 @@ static const NSUInteger kTraceEntriesShown = 8;
         if (result == TranspilerUpdateResultUpdated) {
             [strongSelf applyTranspilerUpdate];
         } else {
+            [strongSelf hideUpdateBanner];
             [strongSelf showUnsupportedAlert:result detail:detail];
         }
     }];
@@ -1444,6 +1476,13 @@ static const NSUInteger kTraceEntriesShown = 8;
 /// Switches to the updater's current transpiler and loads claude.ai again.
 - (void)applyTranspilerUpdate {
     NSLog(@"[transpiler-update] reloading with revision %ld", (long)[TranspilerUpdater shared].currentRevision);
+    self.bannerDownload = nil;
+    self.applyingUpdate = YES;
+    [self ensureUpdateBanner];
+    [self.updateBanner setTitle:@"새 변환기 적용 중…"
+                         detail:[NSString stringWithFormat:@"r%ld", (long)[TranspilerUpdater shared].currentRevision]];
+    [self.updateBanner setProgress:kBannerDownloadShare animated:YES];
+    [self startBannerTimer];
     [self.nativeTranspiler reloadTranspilerSource:[TranspilerUpdater shared].currentSource];
     [self installNormalUserScripts];
     [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:kClaudeURL]]];
@@ -1476,12 +1515,87 @@ static const NSUInteger kTraceEntriesShown = 8;
             if (again == TranspilerUpdateResultUpdated) {
                 [strongSelf applyTranspilerUpdate];
             } else {
+                [strongSelf hideUpdateBanner];
                 [strongSelf reloadClaudeAfterFailure];
             }
         }];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"닫기" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - Update banner
+
+- (void)ensureUpdateBanner {
+    if (self.updateBanner == nil) {
+        self.updateBanner = [[TranspilerUpdateBanner alloc] initWithFrame:CGRectZero];
+        [self.updateBanner showInView:self.view];
+    }
+}
+
+- (void)showDownloadBannerFrom:(NSInteger)from to:(NSInteger)to progress:(NSProgress *)progress {
+    if (self.diagnosticsRunning) {
+        return;
+    }
+    self.bannerDownload = progress;
+    [self ensureUpdateBanner];
+    [self.updateBanner setTitle:@"새 변환기 받는 중…"
+                         detail:[NSString stringWithFormat:@"r%ld → r%ld", (long)from, (long)to]];
+    [self.updateBanner setProgress:0.03f animated:NO];
+    [self startBannerTimer];
+}
+
+- (void)startBannerTimer {
+    if (self.bannerTimer != nil) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.bannerTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf bannerTick];
+    }];
+}
+
+- (void)stopBannerTimer {
+    [self.bannerTimer invalidate];
+    self.bannerTimer = nil;
+}
+
+/// Download: bytes received, or a slow creep when the size is unknown. Reload:
+/// modules run so far, approaching the end without reaching it.
+- (void)bannerTick {
+    TranspilerUpdateBanner *banner = self.updateBanner;
+    if (banner == nil) {
+        [self stopBannerTimer];
+        return;
+    }
+    if (self.bannerDownload != nil) {
+        NSProgress *download = self.bannerDownload;
+        float fraction = download.totalUnitCount > 0
+            ? (float)download.fractionCompleted
+            : MIN(0.9f, banner.progress / kBannerDownloadShare + 0.05f);
+        [banner setProgress:kBannerDownloadShare * fraction animated:YES];
+    } else if (self.applyingUpdate) {
+        float done = 1.0f - expf(-(float)self.modulesEvaluated / 200.0f);
+        [banner setProgress:kBannerDownloadShare + (0.95f - kBannerDownloadShare) * done animated:YES];
+    }
+}
+
+- (void)finishUpdateBannerIfApplying {
+    if (!self.applyingUpdate) {
+        return;
+    }
+    self.applyingUpdate = NO;
+    [self stopBannerTimer];
+    [self.updateBanner finishWithTitle:@"새 변환기 적용 완료"
+                                detail:[NSString stringWithFormat:@"r%ld", (long)[TranspilerUpdater shared].currentRevision]];
+    self.updateBanner = nil;
+}
+
+- (void)hideUpdateBanner {
+    [self stopBannerTimer];
+    self.bannerDownload = nil;
+    [self.updateBanner dismiss];
+    self.updateBanner = nil;
 }
 
 @end

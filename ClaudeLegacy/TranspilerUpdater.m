@@ -227,7 +227,7 @@ static BOOL DownloadIsValid(NSDictionary *manifest, NSData *data, NSString **sou
 }
 
 - (void)fetchSourceFor:(NSDictionary *)manifest manifestData:(NSData *)manifestData {
-    [[self.session dataTaskWithRequest:[self requestFor:kSourceURL]
+    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:[self requestFor:kSourceURL]
                      completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
         NSString *text = nil;
@@ -253,7 +253,16 @@ static BOOL DownloadIsValid(NSDictionary *manifest, NSData *data, NSString **sou
             self.revision = [manifest[@"revision"] integerValue];
         }
         [self finish:TranspilerUpdateResultUpdated detail:nil];
-    }] resume];
+    }];
+    NSInteger from = self.currentRevision;
+    NSInteger to = [manifest[@"revision"] integerValue];
+    NSProgress *progress = task.progress;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.downloadStarted) {
+            self.downloadStarted(from, to, progress);
+        }
+    });
+    [task resume];
 }
 
 @end
