@@ -10,6 +10,7 @@
 #import "LoadingOverlayView.h"
 #import "NativeTranspiler.h"
 #import "NotificationBridge.h"
+#import "TranspilerUpdater.h"
 
 #import <WebKit/WebKit.h>
 #import <os/proc.h>
@@ -158,6 +159,28 @@ static NSString *const kPopoverLayerOrderScript =
        ".observe(document.documentElement||document,{childList:true,subtree:true});"
     "})();";
 
+/// Whether claude.ai's React app took over the page. The server-rendered HTML
+/// already shows text ("로딩 중..."), so a painted page proves nothing: when the
+/// app's modules fail, React never mounts on #root. 'ok' = mounted, 'stuck' =
+/// claude.ai's shell without the app, 'other' = some other page (a Cloudflare
+/// check, an error page) that must not be called a failure.
+static NSString *const kAppMountedScript =
+    @"(function(){var r=document.getElementById('root');"
+     "var n=[document.documentElement,document.body,r].concat(document.body?[].slice.call(document.body.children):[]);"
+     "for(var i=0;i<n.length;i++){var e=n[i];if(!e)continue;var k=Object.keys(e);"
+     "for(var j=0;j<k.length;j++){if(k[j].indexOf('__reactContainer$')===0||k[j].indexOf('__reactFiber$')===0)return 'ok';}}"
+     "return r?'stuck':'other';})()";
+
+/// First look after the page finished loading; claude.ai mounts within a few
+/// seconds when its modules come from the cache.
+static const NSTimeInterval kMountFirstCheck = 15.0;
+static const NSTimeInterval kMountRecheck = 3.0;
+/// Module work must have been quiet (and the app in front) this long before a
+/// page that has not mounted counts as failed...
+static const NSTimeInterval kMountQuietBeforeVerdict = 8.0;
+/// ...unless loading has gone on this long regardless.
+static const NSTimeInterval kMountGiveUp = 90.0;
+
 /// Most recent page events kept for the crash screen.
 static const NSUInteger kMaxTraceEntries = 40;
 static const NSUInteger kTraceEntriesShown = 8;
@@ -211,6 +234,15 @@ static const NSUInteger kTraceEntriesShown = 8;
 @property (nonatomic, assign) BOOL bisectWithTranspiler;
 @property (nonatomic, copy, nullable) NSString *bisectResult;
 
+// Transpiler updates from GitHub, and the "not supported yet" alert
+/// claude.ai's app mounted on the current page.
+@property (nonatomic, assign) BOOL appMounted;
+@property (nonatomic, strong, nullable) NSDate *pageStartedAt;
+@property (nonatomic, strong, nullable) NSDate *becameActiveAt;
+/// The first error the current page reported, shown in the alert.
+@property (nonatomic, copy, nullable) NSString *firstPageError;
+@property (nonatomic, assign) BOOL handlingUnmountedPage;
+
 @end
 
 @implementation ViewController
@@ -230,6 +262,20 @@ static const NSUInteger kTraceEntriesShown = 8;
                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                   forMainFrameOnly:YES];
     [_webView.configuration.userContentController addUserScript:userScript];
+}
+
+/// legacy-transpiler.js as the updater has it: a verified download from GitHub,
+/// or the bundled copy.
+- (void)injectTranspiler {
+    NSString *js = [TranspilerUpdater shared].currentSource;
+    if (js.length == 0) {
+        NSLog(@"[inject] no legacy-transpiler.js");
+        return;
+    }
+    [_webView.configuration.userContentController addUserScript:
+        [[WKUserScript alloc] initWithSource:js
+                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                            forMainFrameOnly:YES]];
 }
 
 - (void)injectIOSVersion {
@@ -305,6 +351,22 @@ static const NSUInteger kTraceEntriesShown = 8;
 
     [self.webView addObserver:self forKeyPath:@"estimatedProgress" options:0 context:NULL];
 
+    self.becameActiveAt = [NSDate date];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(appDidBecomeActive)
+                                                 name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+    // A newer transpiler on GitHub is used right away unless the page is
+    // already up and working; then it waits for the next launch.
+    __weak typeof(self) weakSelf = self;
+    [[TranspilerUpdater shared] checkForUpdate:^(TranspilerUpdateResult result, NSString *detail) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf && result == TranspilerUpdateResultUpdated &&
+            !strongSelf.appMounted && !strongSelf.diagnosticsRunning) {
+            [strongSelf applyTranspilerUpdate];
+        }
+    }];
+
     //[self showLoadingOverlay];
 
     // Injecting the polyfills reads a few hundred files off disk, so give the
@@ -315,6 +377,7 @@ static const NSUInteger kTraceEntriesShown = 8;
 }
 
 - (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_settleTimer invalidate];
     [_webView removeObserver:self forKeyPath:@"estimatedProgress"];
 }
@@ -349,7 +412,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     [self injectIOSVersion];
     [self injectCustomCSS];
     if (transpiler) {
-        [self injectScriptNamed:@"legacy-transpiler"];
+        [self injectTranspiler];
         [self injectScriptNamed:@"patch"];
     }
     if (polyfills.count > 0) {
@@ -639,6 +702,7 @@ static const NSUInteger kTraceEntriesShown = 8;
 /// Remembers the first failure seen while loading; -checkIfSettled decides
 /// whether it actually kept the page from starting.
 - (void)recordErrorMessage:(NSString *)message {
+    [self notePageError:message];
     if (message.length == 0 || self.pageReady) {
         return;
     }
@@ -716,6 +780,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     }
 
     self.navigationFinished = YES;
+    [self scheduleMountCheckAfter:kMountFirstCheck];
     if ([self isLoadingOverlayVisible] && self.modulesDone == 0) {
         [self.loadingOverlay setStage:@"Starting Claude" detail:nil];
         [self.loadingOverlay setProgress:0.28 animated:YES];
@@ -1054,6 +1119,9 @@ static const NSUInteger kTraceEntriesShown = 8;
         if ([stage isEqual:@"boot"]) {
             [self addTrace:@"patch.js running"];
         }
+        if ([stage isEqual:@"error"] && [body[@"message"] isKindOfClass:NSString.class]) {
+            [self notePageError:body[@"message"]];
+        }
         if ([stage isEqual:@"ready"]) {
             [self.nativeTranspiler startPrefetching];
             self.consecutiveCrashes = 0;
@@ -1198,6 +1266,10 @@ static const NSUInteger kTraceEntriesShown = 8;
     self.currentModule = nil;
     self.pageErrors = 0;
     self.pageTrace = [NSMutableArray array];
+    self.appMounted = NO;
+    self.firstPageError = nil;
+    self.pageStartedAt = [NSDate date];
+    self.lastActivity = [NSDate date];
 }
 
 /// What the last page load got through, for the error screen.
@@ -1288,6 +1360,128 @@ static const NSUInteger kTraceEntriesShown = 8;
                       details:jsMessage];
         }
     }
+}
+
+#pragma mark - Transpiler updates
+
+- (void)appDidBecomeActive {
+    self.becameActiveAt = [NSDate date];
+}
+
+- (void)notePageError:(NSString *)message {
+    if (self.firstPageError == nil && message.length > 0) {
+        self.firstPageError = message;
+    }
+}
+
+- (void)scheduleMountCheckAfter:(NSTimeInterval)delay {
+    NSInteger generation = self.pageGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf checkAppMounted:generation];
+    });
+}
+
+/// Polls until claude.ai's app is up. A page whose app never mounts once module
+/// work has gone quiet failed to start: usually claude.ai shipped something the
+/// transpiler cannot handle yet.
+- (void)checkAppMounted:(NSInteger)generation {
+    if (generation != self.pageGeneration || self.appMounted || self.diagnosticsRunning ||
+        ![self.webView.URL.host hasSuffix:@"claude.ai"]) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:kAppMountedScript completionHandler:^(id value, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf.pageGeneration) {
+            return;
+        }
+        if ([value isEqual:@"ok"]) {
+            strongSelf.appMounted = YES;
+            return;
+        }
+        if (![value isEqual:@"stuck"]) {
+            // Not claude.ai's app page (yet): look again later.
+            [strongSelf scheduleMountCheckAfter:kMountRecheck * 2];
+            return;
+        }
+        BOOL active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+        NSTimeInterval quiet = MIN(-[strongSelf.lastActivity timeIntervalSinceNow],
+                                   -[strongSelf.becameActiveAt timeIntervalSinceNow]);
+        NSTimeInterval elapsed = -[strongSelf.pageStartedAt timeIntervalSinceNow];
+        BOOL working = strongSelf.pendingTranspiles > 0 || quiet < kMountQuietBeforeVerdict;
+        if (!active || (working && elapsed < kMountGiveUp)) {
+            [strongSelf scheduleMountCheckAfter:kMountRecheck];
+            return;
+        }
+        [strongSelf appDidNotMount];
+    }];
+}
+
+/// Asks GitHub for a newer transpiler: with one, the page is reloaded with it;
+/// without, the user is told this claude.ai version is not supported yet.
+- (void)appDidNotMount {
+    if (self.handlingUnmountedPage) {
+        return;
+    }
+    self.handlingUnmountedPage = YES;
+    NSLog(@"[transpiler-update] claude.ai did not start (%@)", self.firstPageError ?: @"no error reported");
+    __weak typeof(self) weakSelf = self;
+    [[TranspilerUpdater shared] checkForUpdate:^(TranspilerUpdateResult result, NSString *detail) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf.handlingUnmountedPage = NO;
+        if (result == TranspilerUpdateResultUpdated) {
+            [strongSelf applyTranspilerUpdate];
+        } else {
+            [strongSelf showUnsupportedAlert:result detail:detail];
+        }
+    }];
+}
+
+/// Switches to the updater's current transpiler and loads claude.ai again.
+- (void)applyTranspilerUpdate {
+    NSLog(@"[transpiler-update] reloading with revision %ld", (long)[TranspilerUpdater shared].currentRevision);
+    [self.nativeTranspiler reloadTranspilerSource:[TranspilerUpdater shared].currentSource];
+    [self installNormalUserScripts];
+    [self.webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:kClaudeURL]]];
+}
+
+- (void)showUnsupportedAlert:(TranspilerUpdateResult)result detail:(nullable NSString *)detail {
+    if (self.presentedViewController != nil) {
+        return;
+    }
+    NSString *why = result == TranspilerUpdateResultFailed
+        ? [NSString stringWithFormat:@"GitHub에서 새 변환기를 확인하지 못했어요 (%@). 인터넷 연결을 확인하고 다시 시도해 주세요.",
+           detail ?: @"연결 실패"]
+        : @"GitHub에도 아직 이 버전을 지원하는 변환기가 없어요. 수정본이 올라오면 앱을 다시 켤 때 자동으로 받아서 적용해요.";
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        @"claude.ai가 업데이트되어 화면을 불러오지 못했어요.\n\n%@\n\n변환기 r%ld",
+        why, (long)[TranspilerUpdater shared].currentRevision];
+    if (self.firstPageError.length > 0) {
+        NSString *error = self.firstPageError.length > 200
+            ? [[self.firstPageError substringToIndex:200] stringByAppendingString:@"…"]
+            : self.firstPageError;
+        [message appendFormat:@"\n오류: %@", error];
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"아직 지원하지 않는 claude.ai 버전"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"다시 시도" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [[TranspilerUpdater shared] checkForUpdate:^(TranspilerUpdateResult again, NSString *againDetail) {
+            typeof(self) strongSelf = weakSelf;
+            if (again == TranspilerUpdateResultUpdated) {
+                [strongSelf applyTranspilerUpdate];
+            } else {
+                [strongSelf reloadClaudeAfterFailure];
+            }
+        }];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"닫기" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end

@@ -23,6 +23,7 @@
 		E934A9723055443800056BAB /* legacy-transpiler.js in Resources */ = {isa = PBXBuildFile; fileRef = E934A9713055443800056BAB /* legacy-transpiler.js */; };
 		E9AA10032FD0000000000003 /* LoadingOverlayView.m in Sources */ = {isa = PBXBuildFile; fileRef = E9AA10022FD0000000000002 /* LoadingOverlayView.m */; };
 		E9AA10062FD0000000000006 /* NativeTranspiler.m in Sources */ = {isa = PBXBuildFile; fileRef = E9AA10052FD0000000000005 /* NativeTranspiler.m */; };
+		E9AA100E2FD000000000000E /* TranspilerUpdater.m in Sources */ = {isa = PBXBuildFile; fileRef = E9AA100D2FD000000000000D /* TranspilerUpdater.m */; };
 		E9AA10092FD0000000000009 /* NotificationBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = E9AA10082FD0000000000008 /* NotificationBridge.m */; };
 		E9AA100B2FD000000000000B /* notifications.js in Resources */ = {isa = PBXBuildFile; fileRef = E9AA100A2FD000000000000A /* notifications.js */; };
 /* End PBXBuildFile section */
@@ -84,6 +85,8 @@
 		E9AA10022FD0000000000002 /* LoadingOverlayView.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = LoadingOverlayView.m; sourceTree = "<group>"; };
 		E9AA10042FD0000000000004 /* NativeTranspiler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NativeTranspiler.h; sourceTree = "<group>"; };
 		E9AA10052FD0000000000005 /* NativeTranspiler.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NativeTranspiler.m; sourceTree = "<group>"; };
+		E9AA100C2FD000000000000C /* TranspilerUpdater.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TranspilerUpdater.h; sourceTree = "<group>"; };
+		E9AA100D2FD000000000000D /* TranspilerUpdater.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TranspilerUpdater.m; sourceTree = "<group>"; };
 		E9AA10072FD0000000000007 /* NotificationBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = NotificationBridge.h; sourceTree = "<group>"; };
 		E9AA10082FD0000000000008 /* NotificationBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NotificationBridge.m; sourceTree = "<group>"; };
 		E9AA100A2FD000000000000A /* notifications.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = notifications.js; sourceTree = "<group>"; };
@@ -151,6 +154,8 @@
 				CE123A5B2F5EDE2D008A1A3A /* PolyfillsLoader.m */,
 				CEADC8222F5E8F26000F74EA /* SceneDelegate.h */,
 				CEADC8232F5E8F26000F74EA /* SceneDelegate.m */,
+				E9AA100C2FD000000000000C /* TranspilerUpdater.h */,
+				E9AA100D2FD000000000000D /* TranspilerUpdater.m */,
 				CEADC8252F5E8F26000F74EA /* ViewController.h */,
 				CEADC8262F5E8F26000F74EA /* ViewController.m */,
 				E934A9713055443800056BAB /* legacy-transpiler.js */,
@@ -319,6 +324,7 @@
 				CEADC8272F5E8F26000F74EA /* ViewController.m in Sources */,
 				E9AA10032FD0000000000003 /* LoadingOverlayView.m in Sources */,
 				E9AA10062FD0000000000006 /* NativeTranspiler.m in Sources */,
+				E9AA100E2FD000000000000E /* TranspilerUpdater.m in Sources */,
 				E9AA10092FD0000000000009 /* NotificationBridge.m in Sources */,
 				CE123A5C2F5EDE2D008A1A3A /* PolyfillsLoader.m in Sources */,
 				CEADC8192F5E8F26000F74EA /* AppDelegate.m in Sources */,
@@ -515,6 +521,8 @@
 					"-framework",
 					SafariServices,
 					"-framework",
+					Security,
+					"-framework",
 					WebKit,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.mgefimov.ClaudeLegacy;
@@ -549,6 +557,8 @@
 				OTHER_LDFLAGS = (
 					"-framework",
 					SafariServices,
+					"-framework",
+					Security,
 					"-framework",
 					WebKit,
 				);

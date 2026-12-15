@@ -4,6 +4,7 @@
 //
 
 #import "NativeTranspiler.h"
+#import "TranspilerUpdater.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <JavaScriptCore/JavaScriptCore.h>
@@ -156,8 +157,13 @@ static NSString *SHA256Hex(NSString *string) {
 
 @property (nonatomic, copy) NSString *baseURL;
 @property (nonatomic, copy) NSString *iOSVersion;
-@property (nonatomic, copy, nullable) NSString *transpilerSource;
-@property (nonatomic, copy, nullable) NSString *cacheDirectory;
+// Read from work threads; replaced on the main thread by -reloadTranspilerSource:.
+@property (atomic, copy, nullable) NSString *transpilerSource;
+@property (atomic, copy, nullable) NSString *cacheDirectory;
+/// Bumped whenever the transpiler is replaced: work started before that is not cached.
+@property (atomic, assign) NSInteger sourceGeneration;
+/// The worker boot script's options, kept for reloads. Main thread only.
+@property (nonatomic, copy, nullable) NSString *bootOptions;
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) NSOperationQueue *workQueue;
 
@@ -199,10 +205,8 @@ static NSString *SHA256Hex(NSString *string) {
         config.HTTPMaximumConnectionsPerHost = 6;
         _session = [NSURLSession sessionWithConfiguration:config];
 
-        NSURL *url = [NSBundle.mainBundle URLForResource:@"legacy-transpiler" withExtension:@"js"];
-        _transpilerSource = url
-            ? [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:nil]
-            : nil;
+        // The newest verified copy: one downloaded from GitHub, or the bundled one.
+        _transpilerSource = [TranspilerUpdater shared].currentSource;
         [self setUpCacheDirectory];
     }
     return self;
@@ -450,15 +454,15 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
             return;
         }
         NSString *error = nil;
+        NSInteger generation = strongSelf.sourceGeneration;
+        NSString *path = [strongSelf cachePathForModule:src];
         NSString *result = [strongSelf transpileOnWeb:src code:code];
         if (result == nil) {
             result = [strongSelf transpile:src code:code error:&error];
         }
-        if (result.length > 0) {
-            NSString *path = [strongSelf cachePathForModule:src];
-            if (path != nil) {
-                [result writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            }
+        // The transpiler was replaced meanwhile: this output may be the old one's.
+        if (result.length > 0 && path != nil && generation == strongSelf.sourceGeneration) {
+            [result writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
         }
         dispatch_async(strongSelf.stateQueue, ^{
             [strongSelf finishJob:job code:result source:NativeModuleSourceCompiled needsPageFetch:NO error:error];
@@ -501,17 +505,7 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
     } else {
         return; // callAsyncJavaScript is iOS 14+
     }
-    NSDictionary *options = @{
-        @"BASE_URL": self.baseURL,
-        @"minify": @YES,
-        @"target": @{ @"platform": @"iOS", @"version": self.iOSVersion },
-    };
-    NSData *json = [NSJSONSerialization dataWithJSONObject:options options:0 error:nil];
-    NSString *bootScript = [NSString stringWithFormat:
-        @"var console = { log: function(){}, warn: function(){}, error: function(){} };\n%@\n;"
-         "(function () { try { LegacyTranspiler.init(%@); return typeof LegacyTranspiler.transpile === 'function'; }"
-         " catch (e) { return false; } })()",
-        self.transpilerSource, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding]];
+    NSString *bootScript = [self workerBootScript];
 
     self.webWorkers = [NSMutableArray array];
     for (NSInteger i = 0; i < kWorkerCount; i++) {
@@ -537,6 +531,49 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
         [self.webWorkers addObject:worker];
         [worker load];
     }
+}
+
+/// legacy-transpiler.js and its init, for a web worker. Main thread only.
+- (NSString *)workerBootScript {
+    if (self.bootOptions == nil) {
+        NSDictionary *options = @{
+            @"BASE_URL": self.baseURL,
+            @"minify": @YES,
+            @"target": @{ @"platform": @"iOS", @"version": self.iOSVersion },
+        };
+        NSData *json = [NSJSONSerialization dataWithJSONObject:options options:0 error:nil];
+        self.bootOptions = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    }
+    return [NSString stringWithFormat:
+        @"var console = { log: function(){}, warn: function(){}, error: function(){} };\n%@\n;"
+         "(function () { try { LegacyTranspiler.init(%@); return typeof LegacyTranspiler.transpile === 'function'; }"
+         " catch (e) { return false; } })()",
+        self.transpilerSource, self.bootOptions];
+}
+
+- (void)reloadTranspilerSource:(NSString *)source {
+    if (source.length == 0 || [source isEqualToString:self.transpilerSource]) {
+        return;
+    }
+    self.sourceGeneration += 1;
+    self.transpilerSource = source;
+    [self setUpCacheDirectory];
+    @synchronized (self.idleContexts) {
+        [self.idleContexts removeAllObjects];
+    }
+    // Jobs in flight use the old transpiler: let them finish for whoever waits,
+    // but make the next request for the same module start over.
+    dispatch_async(self.stateQueue, ^{
+        [self.jobs removeAllObjects];
+    });
+    NSString *bootScript = [self workerBootScript];
+    for (WebTranspileWorker *worker in self.webWorkers) {
+        worker.bootScript = bootScript;
+        worker.restarts = 0;
+        [worker load];
+    }
+    NSLog(@"[native-transpiler] transpiler replaced (revision %ld)",
+          (long)[TranspilerUpdater shared].currentRevision);
 }
 
 /// Main thread. A ready worker with nothing to do, or nil. `loading` says
@@ -626,7 +663,7 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
 
 - (nullable JSContext *)makeContext:(NSString **)error {
     if (self.transpilerSource.length == 0) {
-        *error = @"legacy-transpiler.js is missing from the app bundle";
+        *error = @"legacy-transpiler.js is missing";
         return nil;
     }
     // Its own virtual machine, so two transpiles do not take turns on one lock.
@@ -652,6 +689,7 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
 
 /// Runs on a work queue thread.
 - (nullable NSString *)transpile:(NSString *)src code:(NSString *)code error:(NSString **)error {
+    NSInteger generation = self.sourceGeneration;
     JSContext *context = nil;
     @synchronized (self.idleContexts) {
         context = self.idleContexts.lastObject;
@@ -685,8 +723,11 @@ static NSOperationQueuePriority OperationPriority(JobPriority priority) {
     NSLog(@"[native-transpiler] %@ %.0fKB in %.2fs", src.lastPathComponent,
           code.length / 1024.0, -[start timeIntervalSinceNow]);
 
-    @synchronized (self.idleContexts) {
-        [self.idleContexts addObject:context];
+    // A context made from a transpiler that has since been replaced is dropped.
+    if (generation == self.sourceGeneration) {
+        @synchronized (self.idleContexts) {
+            [self.idleContexts addObject:context];
+        }
     }
     if (failure != nil) {
         *error = failure;

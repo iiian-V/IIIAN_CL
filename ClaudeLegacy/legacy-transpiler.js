@@ -1,3 +1,4 @@
+// iiiancli-transpiler-revision: 1
 "use strict";
 var LegacyTranspiler = (() => {
   var __defProp = Object.defineProperty;
@@ -7231,8 +7232,17 @@ var LegacyTranspiler = (() => {
   function transformStaticImports(ast, src) {
     ast.body = ast.body.flatMap((node) => {
       if (node.type !== "ImportDeclaration") return [node];
-      if (node.specifiers.length === 0) return [];
       const moduleCall = moduleExportsAccess(node.source, node.start, node.end, src);
+      // `import "./x.js"` still has to load and run x first. claude.ai's linker
+      // ($lk$) names almost every dependency this way and fails when one is missing.
+      if (node.specifiers.length === 0) {
+        return [{
+          type: "ExpressionStatement",
+          expression: { type: "AwaitExpression", argument: moduleCall, start: node.start, end: node.end },
+          start: node.start,
+          end: node.end
+        }];
+      }
       const moduleAccess = {
         type: "AwaitExpression",
         argument: moduleCall,
@@ -7734,7 +7744,9 @@ var LegacyTranspiler = (() => {
       }
       return [node];
     });
-    if (exports.length > 0) {
+    // Always announce the module, even with nothing exported (`export{}`):
+    // whoever imports it for its side effects waits for this call.
+    {
       const props = exports.map((e) => {
         const key = { type: "Identifier", name: e.key, start: 0, end: 0 };
         const value = { type: "Identifier", name: e.value, start: 0, end: 0 };

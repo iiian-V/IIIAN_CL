@@ -31,6 +31,10 @@ typedef NS_ENUM(NSInteger, NativeModuleSource) {
 /// fail, transpiling falls back to the contexts. Main thread only.
 - (void)attachWebWorkersToView:(UIView *)view;
 
+/// Switches to another legacy-transpiler.js (a newer download): a fresh cache,
+/// fresh JSContexts and reloaded web workers. Main thread only.
+- (void)reloadTranspilerSource:(NSString *)source;
+
 /// Results are delivered on the main queue.
 /// `code` is the transpiled module, or nil with `error` set.
 /// `needsPageFetch` is YES when the module could not be downloaded natively: the

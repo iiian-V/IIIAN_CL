@@ -16,6 +16,15 @@
 - **최초 진입 개선:** 숨겨진 웹뷰(JIT)를 통한 변환 가속. 기기 전체 진입 시간 측정 전
 - **iOS 16.1 대응:** 웹 프로세스 크래시, "소프트웨어가 오래되었습니다" 안내 페이지, 입력창 위 검은 막대 수정
 - **알림:** 백그라운드 상태에서 답변 완료 시 알림. 미검증
+- **변환기 자동 업데이트:** 실행 시 GitHub `remote/`의 새 변환기 확인. 서명 검증 후 적용. claude.ai 화면이 안 뜨면 즉시 재확인, 지원 변환기 부재 시 앱 내 알림
+
+## 구현 방식
+
+- **모듈 처리:** claude.ai 모듈을 앱이 직접 다운로드. `legacy-transpiler`로 iOS 16.1 미지원 문법 변환, `import`/`export`는 자체 모듈 연결 방식으로 변환 후 페이지에서 실행
+- **변환 위치:** 숨겨진 웹뷰(JIT) 3개 병렬 처리, 실패 시 JavaScriptCore. 결과는 변환기 버전별 디스크 캐시
+- **claude.ai 모듈 구조 변경 대응 (2026-12-15):** 새 링커(`$lk$`)의 `import "./x.js"` 의존성 로드, 내보내기 없는 모듈(`export{}`)의 완료 처리
+- **변환기 업데이트:** 실행 시 GitHub `remote/transpiler.json` 확인 → ECDSA P-256 서명 검증 → 더 높은 리비전만 적용. 앱 재설치 불필요
+- **실행 확인:** 페이지 로드 후 React 앱의 `#root` 연결 여부로 판단 (서버 HTML의 "로딩 중..." 화면과 구분). 미연결 시 GitHub 재확인 → 새 변환기 자동 적용, 없으면 "아직 지원하지 않는 claude.ai 버전" 알림
 
 ## 설치
 
@@ -29,6 +38,7 @@
 - `main` 푸시 시 GitHub Actions에서 서명되지 않은 IPA 생성
 - 빌드마다 버전 자동 증가
 - macOS: `./build.sh`
+- 변환기 배포: `python tools/publish-transpiler.py` → `ClaudeLegacy/legacy-transpiler.js`, `remote/` 커밋 후 `main` 푸시. 앱 재설치 불필요
 
 ## 호환성
 
