@@ -216,6 +216,134 @@
     setTimeout(() => link.dispatchEvent(new Event("load")), 0);
   };
 
+  // claude.ai draws busy labels ("thinking", "searching") and a few others as a
+  // gradient clipped to the text, with the text itself made transparent. The
+  // gradients use color-mix(), which WebKit before iOS 16.2 lacks: the
+  // background is dropped and the label vanishes, or it is painted unclipped
+  // as a white bar. Without color-mix those rules get plain text instead. Class
+  // names change with every build, so the rules are found in the stylesheets.
+  const lacksColorMix = !(
+    window.CSS &&
+    CSS.supports &&
+    CSS.supports("color", "color-mix(in srgb, red 50%, white)")
+  );
+  if (lacksColorMix) {
+    const scannedSheets = new WeakSet();
+    const gradientTextSelectors = new Set();
+    let gradientTextFix = null;
+
+    const checkRule = (rule) => {
+      const style = rule.style;
+      if (style.getPropertyValue("-webkit-text-fill-color").trim() !== "transparent") return;
+      const background =
+        style.getPropertyValue("background") + " " + style.getPropertyValue("background-image");
+      if (/gradient/.test(background)) {
+        gradientTextSelectors.add(rule.selectorText);
+      }
+    };
+    const visitRules = (rules) => {
+      for (let i = 0; i < rules.length; i++) {
+        const rule = rules[i];
+        if (rule.type === 7) continue; // @keyframes
+        if (rule.style && rule.selectorText) checkRule(rule);
+        if (rule.cssRules) visitRules(rule.cssRules);
+      }
+    };
+    const writeFix = () => {
+      if (gradientTextFix === null) {
+        gradientTextFix = document.createElement("style");
+        gradientTextFix.id = "iiiancli-gradient-text-fix";
+      }
+      gradientTextFix.textContent = Array.from(gradientTextSelectors)
+        .map((s) => s + "{-webkit-text-fill-color:currentcolor!important;background:none!important}")
+        .join("\n");
+      if (!gradientTextFix.isConnected) {
+        (document.head || document.documentElement).appendChild(gradientTextFix);
+      }
+    };
+    const scanSheets = () => {
+      const before = gradientTextSelectors.size;
+      for (const sheet of Array.from(document.styleSheets)) {
+        if (scannedSheets.has(sheet) || sheet.ownerNode === gradientTextFix) continue;
+        try {
+          visitRules(sheet.cssRules);
+          scannedSheets.add(sheet);
+        } catch (e) {
+          // Still loading (tried again on load), or cross-origin without CORS.
+        }
+      }
+      if (gradientTextSelectors.size !== before) writeFix();
+    };
+    let scanTimer = null;
+    const scheduleScan = () => {
+      if (scanTimer !== null) return;
+      scanTimer = setTimeout(() => {
+        scanTimer = null;
+        scanSheets();
+      }, 30);
+    };
+
+    // Rules added one at a time (CSS-in-JS) never touch the DOM.
+    const insertRule = CSSStyleSheet.prototype.insertRule;
+    CSSStyleSheet.prototype.insertRule = function (rule, index) {
+      const at = insertRule.apply(this, arguments);
+      try {
+        const before = gradientTextSelectors.size;
+        visitRules([this.cssRules[at]]);
+        if (gradientTextSelectors.size !== before) writeFix();
+      } catch (e) {}
+      return at;
+    };
+
+    new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          if (node.tagName === "STYLE") {
+            scheduleScan();
+          } else if (node.tagName === "LINK" && /stylesheet/.test(node.rel)) {
+            node.addEventListener("load", scheduleScan);
+          }
+        }
+        if (mutation.target.tagName === "STYLE") scheduleScan();
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+    document.addEventListener("DOMContentLoaded", scheduleScan);
+    window.addEventListener("load", scheduleScan);
+  }
+
+  // At launch claude.ai switches from the server-rendered page's copies of its
+  // styles (#copies, #parts-copies, #box-copies) to its own stylesheets, and
+  // turns the copies off in the same task. On this WebKit the new sheets take a
+  // few hundred milliseconds to apply, so for that long the page is unstyled:
+  // buttons show the browser's white default (the model picker as a white bar)
+  // and text turns black. Keep the copies on a little longer instead.
+  const staticCopies = new Set(["copies", "parts-copies", "box-copies"]);
+  const styleMedia = Object.getOwnPropertyDescriptor(HTMLStyleElement.prototype, "media");
+  if (styleMedia && styleMedia.set && styleMedia.configurable) {
+    const pendingMedia = new WeakMap();
+    Object.defineProperty(HTMLStyleElement.prototype, "media", {
+      configurable: true,
+      enumerable: styleMedia.enumerable,
+      get() {
+        return pendingMedia.has(this) ? pendingMedia.get(this) : styleMedia.get.call(this);
+      },
+      set(value) {
+        pendingMedia.delete(this);
+        if (staticCopies.has(this.id) && String(value) === "not all") {
+          const element = this;
+          pendingMedia.set(element, value);
+          setTimeout(() => {
+            if (pendingMedia.get(element) !== value) return;
+            pendingMedia.delete(element);
+            styleMedia.set.call(element, value);
+          }, 1500);
+          return;
+        }
+        styleMedia.set.call(this, value);
+      },
+    });
+  }
+
   // The app's own entry used to be `index-<hash>.js`; it is now a module script
   // such as `shared-960-<hash>.js`. Either way it must not run untranspiled.
   const isEntryScript = (node) =>
