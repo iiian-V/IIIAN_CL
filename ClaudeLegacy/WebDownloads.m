@@ -31,19 +31,44 @@
                       isDirectory:YES];
 }
 
-+ (BOOL)shouldDownloadAction:(WKNavigationAction *)action {
-    return action.shouldPerformDownload;
+/// Downloads come only from a chat, an artifact made in one, or Claude Code
+/// (its project folders included; "epitaxy" is Claude Code's own name).
+/// Anywhere else, sign-in above all, every page loads as usual.
++ (BOOL)allowsDownloadsOnPage:(nullable NSURL *)page {
+    if (![page.host.lowercaseString isEqualToString:@"claude.ai"]) {
+        return NO;
+    }
+    NSString *path = page.path ?: @"";
+    for (NSString *prefix in @[@"/chat/", @"/artifact/", @"/artifacts/", @"/public/artifacts/"]) {
+        if ([path hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    for (NSString *section in @[@"/code", @"/epitaxy"]) {
+        if ([path isEqualToString:section] || [path hasPrefix:[section stringByAppendingString:@"/"]]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
-+ (BOOL)shouldDownloadResponse:(WKNavigationResponse *)response {
++ (BOOL)shouldDownloadAction:(WKNavigationAction *)action onPage:(NSURL *)page {
+    return [self allowsDownloadsOnPage:page] && action.shouldPerformDownload;
+}
+
++ (BOOL)shouldDownloadResponse:(WKNavigationResponse *)response onPage:(NSURL *)page {
+    if (![self allowsDownloadsOnPage:page]) {
+        return NO;
+    }
     if (!response.canShowMIMEType) {
         return YES;
     }
     if ([response.response isKindOfClass:NSHTTPURLResponse.class]) {
         NSString *disposition = [(NSHTTPURLResponse *)response.response valueForHTTPHeaderField:@"Content-Disposition"];
         NSString *kind = [[disposition componentsSeparatedByString:@";"].firstObject
-                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        if ([kind caseInsensitiveCompare:@"attachment"] == NSOrderedSame) {
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+        // No header at all is the usual case: kind is nil then, and must not match.
+        if ([kind isEqualToString:@"attachment"]) {
             return YES;
         }
     }

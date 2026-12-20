@@ -779,7 +779,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (@available(iOS 14.5, *)) {
-        if (self.webDownloads != nil && [WebDownloads shouldDownloadAction:navigationAction]) {
+        if (self.webDownloads != nil && [WebDownloads shouldDownloadAction:navigationAction onPage:webView.URL]) {
             decisionHandler(WKNavigationActionPolicyDownload);
             return;
         }
@@ -791,7 +791,7 @@ static const NSUInteger kTraceEntriesShown = 8;
     decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
                       decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     if (@available(iOS 14.5, *)) {
-        if (self.webDownloads != nil && [WebDownloads shouldDownloadResponse:navigationResponse]) {
+        if (self.webDownloads != nil && [WebDownloads shouldDownloadResponse:navigationResponse onPage:webView.URL]) {
             decisionHandler(WKNavigationResponsePolicyDownload);
             return;
         }
