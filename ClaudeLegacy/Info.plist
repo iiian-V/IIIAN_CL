@@ -2,6 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Claude에서 받은 이미지를 사진 앱에 저장합니다.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>사진 앱의 이미지를 Claude에 첨부합니다.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>사진을 찍어 Claude에 첨부합니다.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Claude에 음성으로 입력합니다.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

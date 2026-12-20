@@ -12,6 +12,7 @@
 #import "NotificationBridge.h"
 #import "TranspilerUpdater.h"
 #import "TranspilerUpdateBanner.h"
+#import "WebDownloads.h"
 
 #import <WebKit/WebKit.h>
 #import <os/proc.h>
@@ -254,6 +255,9 @@ static const NSUInteger kTraceEntriesShown = 8;
 /// The page is reloading with a newer transpiler; done once the app mounts.
 @property (nonatomic, assign) BOOL applyingUpdate;
 
+/// Files the page downloads (iOS 14.5 and later): a WebDownloads.
+@property (nonatomic, strong, nullable) id webDownloads;
+
 @end
 
 @implementation ViewController
@@ -345,6 +349,9 @@ static const NSUInteger kTraceEntriesShown = 8;
     _webView.backgroundColor = UIColor.clearColor;
     _webView.navigationDelegate = self;
     _webView.scrollView.scrollEnabled = YES;
+    if (@available(iOS 14.5, *)) {
+        self.webDownloads = [[WebDownloads alloc] initWithPresenter:self];
+    }
 
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"patchScript"];
     [self.webView.configuration.userContentController addScriptMessageHandler:self name:@"loadingStatus"];
@@ -767,6 +774,42 @@ static const NSUInteger kTraceEntriesShown = 8;
 }
 
 #pragma mark - WKNavigationDelegate
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    if (@available(iOS 14.5, *)) {
+        if (self.webDownloads != nil && [WebDownloads shouldDownloadAction:navigationAction]) {
+            decisionHandler(WKNavigationActionPolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+                      decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    if (@available(iOS 14.5, *)) {
+        if (self.webDownloads != nil && [WebDownloads shouldDownloadResponse:navigationResponse]) {
+            decisionHandler(WKNavigationResponsePolicyDownload);
+            return;
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView
+    navigationAction:(WKNavigationAction *)navigationAction
+   didBecomeDownload:(WKDownload *)download API_AVAILABLE(ios(14.5)) {
+    [(WebDownloads *)self.webDownloads track:download];
+}
+
+- (void)webView:(WKWebView *)webView
+    navigationResponse:(WKNavigationResponse *)navigationResponse
+     didBecomeDownload:(WKDownload *)download API_AVAILABLE(ios(14.5)) {
+    [(WebDownloads *)self.webDownloads track:download];
+}
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     [self beginPageGeneration];
